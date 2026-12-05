@@ -108,13 +108,6 @@ Each dataset produces `demos.jsonl` (retrieval pool) and `eval.jsonl` (evaluatio
 | `task_type` | `classification` / `vqa` / `caption` / subject name |
 | `source` | Source dataset name |
 
-## Design notes
-
-- **Self-contained**: utility functions (logging, JSONL I/O, directory creation) are inlined in the script; there are no imports from other project modules.
-- **Parquet-first**: each dataset is read once per parquet file; images embedded in parquet are decoded and saved as PNG. Official JSON/token formats are supported as fallbacks.
-- **Reproducible splits**: `demos.jsonl` / `eval.jsonl` are produced by shuffling with a fixed seed.
-- **Portable paths**: defaults resolve relative to the script location; no machine-specific absolute paths are hardcoded.
-
 ## License
 
 MIT
