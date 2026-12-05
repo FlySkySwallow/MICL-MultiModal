@@ -4,7 +4,7 @@ A portable data-preparation utility for **retrieval-augmented Multimodal In-Cont
 
 ## What this repository provides
 
-- `prepare_data.py` — a **self-contained** converter (no external project modules required). It reads the raw downloads directly, including single-volume and split ZIP archives, as well as already-extracted directories.
+- `prepare_data.py` — a **self-contained** converter (no external project modules required). It extracts the raw ZIP archives once, then converts the local files into JSONL. Multi-volume archives are supported.
 - `datasets/` — local directory for raw downloads (not tracked by git).
 
 The converter supports four datasets:
@@ -23,7 +23,7 @@ All raw dataset archives are distributed through one Baidu Netdisk link:
 - URL: https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa
 - Extraction code: `nuaa`
 
-After downloading, place the ZIP files (or extracted directories) under `datasets/` using the layout shown below. No manual extraction is required: the script opens the archives directly, including multi-volume sets such as `VQAv2.z01 ... VQAv2.z10 + VQAv2.zip` and `Flickr30k.zip.001/.002`.
+After downloading, place the ZIP files (or extracted directories) under `datasets/` using the layout shown below. No manual extraction is required: the script extracts the needed members once into `datasets/<name>/_extracted/` (using sequential I/O, which is much faster than random reads from a split archive) and reuses them on later runs. Multi-volume sets such as `VQAv2.z01 ... VQAv2.z10 + VQAv2.zip` and `Flickr30k.zip.001/.002` are supported.
 
 ## Installation
 
@@ -45,6 +45,7 @@ MICL-MultiModal/
 │   ├── VQAv2/           # VQAv2.z01 ... .z10 + VQAv2.zip
 │   ├── Flickr30k/       # Flickr30k.zip.001 / .002
 │   └── CIFAR-100/       # CIFAR-100.zip
+│   # each <name>/_extracted/ is created by the script (NOT tracked by git)
 └── output/              # generated, NOT tracked by git
     ├── scienceqa/{demos.jsonl, eval.jsonl, images/}
     ├── vqav2/{demos.jsonl, eval.jsonl, images/}
@@ -70,8 +71,8 @@ python prepare_data.py --dataset cifar100 --max-samples 32
 python prepare_data.py --dataset vqav2 \
   --root /path/to/VQAv2 --out-root /path/to/output
 
-# Force reading an already-extracted directory instead of a ZIP
-python prepare_data.py --dataset vqav2 --root /path/to/extracted --no-archive
+# Skip extraction and convert an already-extracted directory directly
+python prepare_data.py --dataset vqav2 --root /path/to/extracted --no-extract
 ```
 
 ### Arguments
@@ -84,11 +85,11 @@ python prepare_data.py --dataset vqav2 --root /path/to/extracted --no-archive
 | `--max-samples` | unlimited | Cap the number of samples (for smoke tests) |
 | `--eval-ratio` | `0.2` | Fraction of samples reserved for evaluation |
 | `--seed` | `42` | Shuffle seed for reproducible demo/eval splits |
-| `--no-archive` | off | Ignore ZIP archives and read only extracted files |
+| `--no-extract` | off | Skip extraction; read directly from an already-extracted directory |
 
 ## Output format
 
-Each dataset produces `demos.jsonl` (retrieval pool) and `eval.jsonl` (evaluation set), plus an `images/` folder. Every line follows the same schema:
+Each dataset produces `demos.jsonl` (retrieval pool) and `eval.jsonl` (evaluation set), plus an `images/` folder. Images are deduplicated: when several questions share the same source image (e.g. VQAv2 has ~10 questions per COCO image), only one PNG is written and every sample references it. Every line follows the same schema:
 
 ```json
 {
