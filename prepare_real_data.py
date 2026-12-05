@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Convert four public multimodal datasets into a unified MICL JSONL format.
 
-Supported datasets (download links are documented in README.md / datasets/README.md):
+Dataset archive:
+    https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa  (extraction code: nuaa)
+
+Supported datasets (expected on-disk layout is documented in README.md):
     scienceqa  -- lmms-lab/ScienceQA-IMG (parquet, embedded images)
     vqav2      -- VQAv2 (parquet or images + Questions/Answers JSON)
     flickr30k  -- Flickr30k (parquet or images + captions)

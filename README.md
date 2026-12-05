@@ -5,16 +5,25 @@ A portable data-preparation utility for **retrieval-augmented Multimodal In-Cont
 ## What this repository provides
 
 - `prepare_real_data.py` — a **self-contained** converter (no external project modules required).
-- `datasets/README.md` — download links and expected on-disk layout for each source dataset.
+- `datasets/` — local directory for raw downloads (not tracked by git).
 
 The converter supports four datasets:
 
 | Dataset | Task | Source |
 |---|---|---|
-| ScienceQA-IMG | multiple-choice science VQA | [lmms-lab/ScienceQA-IMG](https://huggingface.co/datasets/lmms-lab/ScienceQA-IMG) |
-| VQAv2 | open-ended visual QA | [visualqa.org](https://visualqa.org/download.html) / [lmms-lab/VQAv2](https://huggingface.co/datasets/lmms-lab/VQAv2) |
-| Flickr30k | image captioning | [BryanPlummer/flickr30k_entities](https://github.com/BryanPlummer/flickr30k_entities) / [WhereIsAI/flickr30k-v2](https://huggingface.co/datasets/WhereIsAI/flickr30k-v2) |
-| CIFAR-100 | object classification | [cifar.cs.toronto.edu](https://www.cs.toronto.edu/~kriz/cifar.html) |
+| ScienceQA-IMG | multiple-choice science VQA | [Baidu Netdisk](https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa) |
+| VQAv2 | open-ended visual QA | [Baidu Netdisk](https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa) |
+| Flickr30k | image captioning | [Baidu Netdisk](https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa) |
+| CIFAR-100 | object classification | [Baidu Netdisk](https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa) |
+
+## Dataset download
+
+All raw dataset archives are distributed through one Baidu Netdisk link:
+
+- URL: https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa
+- Extraction code: `nuaa`
+
+After downloading, place the archives/directories under `datasets/` using the layout shown below.
 
 ## Installation
 
@@ -43,7 +52,7 @@ MICL-MultiModal/
     └── cifar100/{demos.jsonl, eval.jsonl, images/}
 ```
 
-> **Note:** Raw datasets are large (several GB) and are **not** included in this repository. Download them from the links in `datasets/README.md` and place them under `datasets/<name>/`. The `.gitignore` excludes `datasets/` and `output/` so no large files or generated artifacts are committed.
+> **Note:** Raw datasets are large (several GB) and are **not** included in this repository. Download them from the Baidu Netdisk link above and place them under `datasets/<name>/`. The `.gitignore` excludes `datasets/` and `output/` so no large files or generated artifacts are committed.
 
 ## Usage
 

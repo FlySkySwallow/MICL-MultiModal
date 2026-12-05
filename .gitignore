@@ -1,6 +1,5 @@
 # Raw datasets (large downloads, not committed)
 datasets/*
-!datasets/README.md
 
 # Generated output
 output/
