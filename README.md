@@ -4,7 +4,7 @@ A portable data-preparation utility for **retrieval-augmented Multimodal In-Cont
 
 ## What this repository provides
 
-- `prepare_real_data.py` — a **self-contained** converter (no external project modules required).
+- `prepare_data.py` — a **self-contained** converter (no external project modules required). It reads the raw downloads directly, including single-volume and split ZIP archives, as well as already-extracted directories.
 - `datasets/` — local directory for raw downloads (not tracked by git).
 
 The converter supports four datasets:
@@ -23,7 +23,7 @@ All raw dataset archives are distributed through one Baidu Netdisk link:
 - URL: https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa
 - Extraction code: `nuaa`
 
-After downloading, place the archives/directories under `datasets/` using the layout shown below.
+After downloading, place the ZIP files (or extracted directories) under `datasets/` using the layout shown below. No manual extraction is required: the script opens the archives directly, including multi-volume sets such as `VQAv2.z01 ... VQAv2.z10 + VQAv2.zip` and `Flickr30k.zip.001/.002`.
 
 ## Installation
 
@@ -31,7 +31,7 @@ After downloading, place the archives/directories under `datasets/` using the la
 pip install pandas pyarrow pillow
 ```
 
-Python 3.10+ recommended. GPU is **not** required — this script only reads parquet files, resizes images and writes JSONL.
+Python 3.10+ recommended. GPU is **not** required — the script reads archives/parquet files, decodes images and writes JSONL.
 
 ## Data layout
 
@@ -39,12 +39,12 @@ All paths default to being **relative to this script's directory**, so the repo 
 
 ```
 MICL-MultiModal/
-├── prepare_real_data.py
+├── prepare_data.py
 ├── datasets/            # <- put raw downloads here (NOT tracked by git)
-│   ├── ScienceQA-IMG/
-│   ├── VQAv2/
-│   ├── flickr30k/
-│   └── cifar100/
+│   ├── ScienceQA/       # ScienceQA.zip
+│   ├── VQAv2/           # VQAv2.z01 ... .z10 + VQAv2.zip
+│   ├── Flickr30k/       # Flickr30k.zip.001 / .002
+│   └── CIFAR-100/       # CIFAR-100.zip
 └── output/              # generated, NOT tracked by git
     ├── scienceqa/{demos.jsonl, eval.jsonl, images/}
     ├── vqav2/{demos.jsonl, eval.jsonl, images/}
@@ -58,17 +58,20 @@ MICL-MultiModal/
 
 ```bash
 # Convert one dataset (uses ./datasets/<name> by default)
-python prepare_real_data.py --dataset scienceqa
+python prepare_data.py --dataset scienceqa
 
 # Convert all four datasets
-python prepare_real_data.py --dataset all
+python prepare_data.py --dataset all
 
 # Smoke test: limit to the first N samples
-python prepare_real_data.py --dataset cifar100 --max-samples 32
+python prepare_data.py --dataset cifar100 --max-samples 32
 
 # Custom paths (useful when raw data lives elsewhere)
-python prepare_real_data.py --dataset vqav2 \
+python prepare_data.py --dataset vqav2 \
   --root /path/to/VQAv2 --out-root /path/to/output
+
+# Force reading an already-extracted directory instead of a ZIP
+python prepare_data.py --dataset vqav2 --root /path/to/extracted --no-archive
 ```
 
 ### Arguments
@@ -81,6 +84,7 @@ python prepare_real_data.py --dataset vqav2 \
 | `--max-samples` | unlimited | Cap the number of samples (for smoke tests) |
 | `--eval-ratio` | `0.2` | Fraction of samples reserved for evaluation |
 | `--seed` | `42` | Shuffle seed for reproducible demo/eval splits |
+| `--no-archive` | off | Ignore ZIP archives and read only extracted files |
 
 ## Output format
 
