@@ -1,0 +1,16 @@
+# Raw datasets (large downloads, not committed)
+datasets/*
+
+# Generated output
+output/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
