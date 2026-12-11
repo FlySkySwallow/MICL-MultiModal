@@ -6,10 +6,11 @@ A portable toolkit for **retrieval-augmented Multimodal In-Context Learning (MIC
 
 - `prepare_data.py` — a **self-contained** converter (no external project modules required). It extracts the raw ZIP archives once, then converts the local files into JSONL. Multi-volume archives are supported.
 - `scripts/eval_zero_shot.py` — evaluation framework + **zero-shot baseline** on the four datasets. Loads the VLM once (4-bit NF4), samples a fixed number of queries per dataset with a fixed seed, scores predictions with dataset-appropriate metrics, and writes per-dataset JSON plus an aggregate baseline table.
+- `scripts/rescore_flickr_cider.py` — recomputes CIDEr from saved predictions without reloading the 7B (useful when changing only the caption metric).
 - `src/` — scoring and prompt modules used by the evaluator:
   - `metrics.py` — task-aware answer extraction and scoring (pure Python, unit-testable without a GPU).
   - `prompt.py` — zero-shot message construction (one image + question, real chat template).
-  - `clip_scorer.py` — CLIP image–text cosine used for Flickr30k caption scoring.
+  - `cider.py` — CIDEr caption scorer (1–4-gram TF-IDF cosine, pure Python, no Java dependency).
 - `datasets/` — local directory for raw downloads (not tracked by git).
 - `results/` — evaluation outputs (not tracked by git).
 
@@ -132,7 +133,7 @@ A single exact-match metric would be wrong here. Each dataset gets a task-approp
 | ScienceQA | answer with option text only | option letter / option text | normalized exact-match |
 | VQAv2 | **answer with a short phrase** | strip prefix; collapse leading yes/no clauses | normalized exact-match over multiple references |
 | CIFAR-100 | answer with the class name only | keep descriptive sentence | class-token recall (all class-name tokens present) |
-| Flickr30k | describe in one sentence | full caption | CLIP image–text cosine vs. best reference (falls back to token-F1 if CLIP is unavailable) |
+| Flickr30k | describe in one sentence | full caption | **CIDEr** (1–4-gram TF-IDF cosine, averaged over 5 references) |
 
 > The short-answer instruction matters: without it, VQAv2 predictions become
 > full descriptive sentences ("The brown thing appears to be...") while the
@@ -140,13 +141,21 @@ A single exact-match metric would be wrong here. Each dataset gets a task-approp
 > the answer is semantically present. This was verified empirically (0.00 →
 > 0.65 on a 20-sample probe after adding the instruction).
 
+> **CIDEr details.** `src/cider.py` implements the standard TF-IDF cosine form
+> (1–4 grams, equal weights, averaged over all reference captions). IDF is
+> estimated once over the evaluated references, with an n-gram counted at most
+> once per image. A lightweight lowercase/contraction-splitting tokenizer is
+> used instead of PTBTokenizer, so **no Java / CoreNLP dependency is needed**.
+> Scores are reported on a 0–1 scale and are not expected to be numerically
+> identical to `pycocoevalcap` output.
+
 ### Install
 
 ```bash
 pip install torch transformers accelerate bitsandbytes qwen-vl-utils pillow numpy
 ```
 
-A CUDA GPU is expected for the 7B model (4-bit NF4). CLIP is only loaded when Flickr30k is evaluated.
+A CUDA GPU is expected for the 7B model (4-bit NF4). Caption scoring is pure Python; no external caption scorer or CLIP model is loaded.
 
 ### Run
 
@@ -167,6 +176,15 @@ python scripts/eval_zero_shot.py \
   --data-root D:/path/to/output --dry-run --num-samples 10
 ```
 
+To change only the Flickr30k caption metric on an existing run (no 7B reload):
+
+```bash
+python scripts/rescore_flickr_cider.py \
+  --data-root D:/path/to/output \
+  --result-json D:/path/to/results/zero_shot_old/zero_shot_flickr30k.json \
+  --output-dir D:/path/to/results/zero_shot_cider
+```
+
 ### Arguments
 
 | Flag | Default | Meaning |
@@ -178,25 +196,24 @@ python scripts/eval_zero_shot.py \
 | `--max-new-tokens` | `48` | Generation budget |
 | `--seed` | `42` | Sampling seed |
 | `--output-dir` | `./results/zero_shot` | Where JSON + Markdown tables are written |
-| `--clip-model` | local CLIP cache / HF id | CLIP weights for Flickr30k scoring |
 | `--dry-run` | off | Skip model load; feed gold answers as predictions |
 
 ### Outputs
 
-For each dataset: `zero_shot_<dataset>.json` (accuracy + per-sample predictions/scores), plus `baseline_table.json` and `baseline_table.md` aggregating all four. Raw data, model weights, and generated outputs are git-ignored.
+For each dataset: `zero_shot_<dataset>.json` (per-sample predictions/scores plus summary), plus `baseline_table.json` and `baseline_table.md` aggregating all four. In the table, **Score** is the mean per-sample metric; for binary metrics it equals accuracy and `Correct / N` is the hit count. For CIDEr, `Correct / N` is not applicable (`—`). Raw data, model weights, and generated outputs are git-ignored.
 
 ### Baseline results
 
 Zero-shot baseline on the four datasets. Setup: Qwen2.5-VL-7B-Instruct (4-bit NF4), 200 queries per dataset sampled with seed 42, `max_new_tokens=48`. No in-context demos and no retrieval are used. All datasets produced zero empty predictions.
 
-| Dataset | Metric | Accuracy | Correct / N |
+| Dataset | Metric | Score | Correct / N |
 |---|---|---:|---:|
 | ScienceQA | normalized exact-match | 0.8700 | 174 / 200 |
 | VQAv2 | normalized exact-match | 0.8150 | 163 / 200 |
-| Flickr30k | CLIP image–text cosine | 0.9650 | 193 / 200 |
-| CIFAR-100 | class-token recall | 0.3650 | 73 / 200 |
+| Flickr30k | CIDEr | 0.1022 | — |
+| CIFAR-100 | class-token recall | 0.3900 | 73 / 200 |
 
-CIFAR-100 is the hardest zero-shot case (100 fine-grained classes, 0.365); this is the task where retrieval-augmented in-context learning is expected to help most. Flickr30k scores highest because its metric measures caption–image alignment rather than exact string match.
+Score is the mean per-sample metric. For CIFAR-100, mean token recall (0.3900) differs from the strict all-tokens-present accuracy (0.3650 = 73/200). CIFAR-100 is the hardest zero-shot case (100 fine-grained classes); this is the task where retrieval-augmented in-context learning is expected to help most. Flickr30k now uses CIDEr instead of CLIP image–text cosine: the previous 0.965 was a cosine-alignment score and is **not comparable** to the CIDEr value above.
 
 ## License
 

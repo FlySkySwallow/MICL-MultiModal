@@ -8,7 +8,7 @@ Scope (deliberately minimal for the first evaluation milestone):
     - Four datasets: scienceqa / vqav2 / flickr30k / cifar100.
 
 The model is loaded once (4-bit NF4 on GPU) and reused for all datasets.
-Flickr30k uses CLIP image-text similarity (not exact-match); all other
+Flickr30k uses CIDEr (n-gram TF-IDF cosine, not exact-match); all other
 datasets use task-aware normalized exact-match / class-token recall.
 
 Expected W1 data layout:
@@ -33,12 +33,12 @@ import logging
 import random
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.clip_scorer import DEFAULT_CLIP_LOCAL, CLIPScorer  # noqa: E402
+from src.cider import build_context_from_rows  # noqa: E402
 from src.metrics import score_sample, summarize  # noqa: E402
 from src.prompt import build_zero_shot_messages  # noqa: E402
 
@@ -60,7 +60,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-new-tokens", type=int, default=48)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--output-dir", default=str(ROOT / "results" / "zero_shot"))
-    p.add_argument("--clip-model", default=DEFAULT_CLIP_LOCAL, help="CLIP 权重路径（Flickr30k 评分用）")
     p.add_argument(
         "--dry-run", action="store_true", help="不加载 7B，用标准答案当预测验证数据/评分链路"
     )
@@ -147,13 +146,6 @@ def main() -> None:
         model, processor = load_model(args.checkpoint)
         log.info("Model loaded.")
 
-    # CLIP scorer only needed for Flickr30k caption scoring.
-    caption_fn: Callable[[str, str], float | None] | None = None
-    if "flickr30k" in args.datasets:
-        scorer = CLIPScorer(model_name=args.clip_model, logger=log)
-        if scorer.load():
-            caption_fn = scorer.similarity
-
     all_summaries: list[dict[str, Any]] = []
     for ds in args.datasets:
         ds_dir = data_root / ds
@@ -166,12 +158,16 @@ def main() -> None:
         query_rows = sample_queries(query_rows, args.num_samples, args.seed)
         log.info("=== %s: queries=%d (seed=%d) ===", ds, len(query_rows), args.seed)
 
+        # CIDEr IDF is computed once over the evaluated corpus (all references
+        # of the sampled queries), not per sample.
+        cider_ctx = build_context_from_rows(query_rows) if ds == "flickr30k" else None
+
         results: list[dict[str, Any]] = []
         for i, rec in enumerate(query_rows):
             pred = str(rec.get("answer", "")) if args.dry_run else generate_one(
                 model, processor, rec, args.max_new_tokens, ds
             )
-            scored = score_sample(rec, pred, ds, caption_fn)
+            scored = score_sample(rec, pred, ds, cider_ctx)
             scored.update(id=rec.get("id"))
             results.append(scored)
             if (i + 1) % 10 == 0:
@@ -185,13 +181,17 @@ def main() -> None:
         out_path = out_dir / f"zero_shot_{ds}.json"
         out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         all_summaries.append(summary)
+        correct_cell = (
+            f"{summary['correct']}/{summary['num_samples']}"
+            if summary["correct"] is not None
+            else "n/a"
+        )
         log.info(
-            "DONE %s metric=%s acc=%.4f correct=%d/%d empty=%d -> %s",
+            "DONE %s metric=%s score=%.4f correct=%s empty=%d -> %s",
             ds,
             summary["metric"],
-            summary["accuracy"],
-            summary["correct"],
-            summary["num_samples"],
+            summary["mean_score"],
+            correct_cell,
             summary["empty_predictions"],
             out_path.name,
         )
@@ -201,6 +201,8 @@ def main() -> None:
         {
             "dataset": s["dataset"],
             "metric": s["metric"],
+            "metric_kind": s["metric_kind"],
+            "score": s["mean_score"],
             "accuracy": s["accuracy"],
             "correct": s["correct"],
             "num_samples": s["num_samples"],
@@ -214,13 +216,19 @@ def main() -> None:
     md = [
         "# Zero-shot baseline (four datasets)",
         "",
-        "| Dataset | Metric | Accuracy | Correct / N | Empty preds |",
+        "For binary metrics, Score equals accuracy and Correct / N is the number of hits. "
+        "For CIDEr, Score is the mean CIDEr over queries (0-1) and Correct / N is not applicable.",
+        "",
+        "| Dataset | Metric | Score | Correct / N | Empty preds |",
         "|---|---|---:|---:|---:|",
     ]
     for r in table:
+        correct_cell = (
+            f"{r['correct']}/{r['num_samples']}" if r["metric_kind"] == "binary" else "\u2014"
+        )
         md.append(
-            f"| {r['dataset']} | {r['metric']} | {r['accuracy']:.4f} | "
-            f"{r['correct']}/{r['num_samples']} | {r['empty_predictions']} |"
+            f"| {r['dataset']} | {r['metric']} | {r['score']:.4f} | "
+            f"{correct_cell} | {r['empty_predictions']} |"
         )
     (out_dir / "baseline_table.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     log.info("All done. Baseline table: %s", out_dir / "baseline_table.md")

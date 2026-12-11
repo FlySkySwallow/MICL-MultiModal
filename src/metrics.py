@@ -1,10 +1,10 @@
 """Task-aware answer scoring for the four locked benchmarks.
 
 Critical design point: the four datasets CANNOT share one exact-match metric.
-- cifar100   : class name, strings like "house" / "sea"  -> exact-match (normalized)
-- scienceqa  : option text (question lists "Options:\\nA. ...\\nB. ...") -> exact-match
+- cifar100   : class name, strings like "house" / "sea" -> exact-match (normalized)
+- scienceqa  : option text (question lists "Options:\nA. ...\nB. ...") -> exact-match
 - vqav2      : short free-form answer, multiple references -> normalized exact-match, any hit
-- flickr30k  : generative caption -> CLIP image-text cosine similarity (NOT exact-match)
+- flickr30k  : generative caption -> CIDEr (n-gram TF-IDF cosine, NOT exact-match)
 
 This module is pure Python (no torch) so it can be unit-tested without loading
 the 7B model.
@@ -15,13 +15,15 @@ from __future__ import annotations
 import re
 import string
 from collections import Counter
-from typing import Any, Callable
+from typing import Any
+
+from src.cider import CIDErContext
 
 
 def norm(text: str) -> str:
     """Normalize a short answer: lowercase, strip articles/punctuation/whitespace."""
     text = str(text).strip().lower()
-    text = text.replace("’", "'")
+    text = text.replace("\u2019", "'")
     # Remove leading article
     text = re.sub(r"^(a|an|the)\s+", "", text)
     # Drop punctuation (keep internal spaces)
@@ -32,9 +34,6 @@ def norm(text: str) -> str:
 # ---------------------------------------------------------------------------
 # Prediction extraction: pull the answer out of a possibly verbose model output
 # ---------------------------------------------------------------------------
-_LETTER_RE = re.compile(r"(?:answer\s*(?:is|:)?\s*)?[\(\[]?([A-Da-d])[\)\].]?(?:\s|$|-)")
-
-
 def extract_pred(pred: str, dataset: str, question: str = "") -> str:
     """Extract a comparable prediction string from raw model output."""
     raw = pred.strip()
@@ -83,7 +82,7 @@ def extract_pred(pred: str, dataset: str, question: str = "") -> str:
 
 
 def _option_text(question: str, letter: str) -> str | None:
-    """Map option letter to its text from a question containing 'A. xxx\\nB. yyy'."""
+    """Map option letter to its text from a question containing 'A. xxx\nB. yyy'."""
     m = re.search(rf"(?:^|\n)\s*{re.escape(letter)}\.\s*(.+?)(?=\n\s*[A-D]\.|\nAnswer|$)", question, flags=re.S)
     return m.group(1).strip() if m else None
 
@@ -95,13 +94,13 @@ def score_sample(
     record: dict[str, Any],
     pred_raw: str,
     dataset: str,
-    caption_sim_fn: Callable[[str, str], float | None] | None = None,
+    cider_ctx: CIDErContext | None = None,
 ) -> dict[str, Any]:
-    """Score one prediction. Returns dict with extracted/correct/metric/extra.
+    """Score one prediction. Returns extracted/score/metric/binary/extra.
 
-    ``caption_sim_fn(image_path, caption) -> cosine`` is required for flickr30k;
-    when unavailable we fall back to a token-overlap proxy and mark it in
-    ``metric`` so the result is not mistaken for the real metric.
+    ``cider_ctx`` is required for flickr30k. It is built once per evaluation
+    corpus from all reference captions, so the IDF weights are shared across
+    every sample (standard CIDEr practice).
     """
     answers = record.get("answers") or [record.get("answer", "")]
     answers = [str(a) for a in answers if str(a).strip()]
@@ -113,44 +112,25 @@ def score_sample(
         "gold": gold,
         "pred_raw": pred_raw.strip(),
         "metric": "",
+        "binary": True,
         "correct": False,
         "score": 0.0,
+        "image_path": image_path,
     }
 
     if dataset == "flickr30k":
-        sims = None
-        if caption_sim_fn is not None:
-            pred_sim = caption_sim_fn(image_path, extracted)
-            if pred_sim is not None:
-                # Reference score = best similarity among the 5 GT captions
-                ref_sim = max(
-                    (s for s in (caption_sim_fn(image_path, a) for a in answers) if s is not None),
-                    default=None,
-                )
-                if ref_sim is not None:
-                    sims = (pred_sim, ref_sim)
-        if sims is not None:
-            pred_sim, ref_sim = sims
-            # Cap reference at 0.9 to avoid punishing strong refs; threshold = 0.85 * ref
-            threshold = min(0.9, ref_sim) * 0.85
-            out.update(
-                metric="clip_cosine",
-                score=round(pred_sim, 4),
-                threshold=round(threshold, 4),
-                reference=round(ref_sim, 4),
-                correct=bool(pred_sim >= threshold),
+        if cider_ctx is None:
+            raise RuntimeError(
+                "Flickr30k requires a CIDErContext built from the evaluation "
+                "references; pass it as the 4th argument to score_sample()."
             )
-        else:
-            # Fallback: unigram token F1 against best reference caption
-            pt = set(norm(extracted).split())
-            best = 0.0
-            for a in answers:
-                gt = set(norm(a).split())
-                if not pt or not gt:
-                    continue
-                f1 = 2 * len(pt & gt) / (len(pt) + len(gt))
-                best = max(best, f1)
-            out.update(metric="token_f1_fallback", score=round(best, 4), threshold=0.3, correct=bool(best >= 0.3))
+        score = cider_ctx.score(extracted, answers)
+        out.update(
+            metric="cider",
+            score=round(score, 4),
+            binary=False,
+            correct=None,  # continuous metric: no binary decision
+        )
         return out
 
     # scienceqa / vqav2: normalized exact-match
@@ -181,8 +161,13 @@ def score_sample(
 
 
 def summarize(results: list[dict[str, Any]], mode: str, dataset: str, top_k: int) -> dict[str, Any]:
+    """Aggregate per-sample results; continuous metrics report mean score."""
     n = len(results)
-    correct = sum(1 for r in results if r["correct"])
+    binary_results = [r for r in results if r.get("binary", True)]
+    correct = sum(1 for r in binary_results if r.get("correct"))
+    mean_score = sum(float(r.get("score", 0.0)) for r in results) / n if n else 0.0
+    is_binary = bool(binary_results)
+    primary = (correct / len(binary_results)) if is_binary and binary_results else mean_score
     metrics = Counter(r.get("metric", "") for r in results)
     return {
         "mode": mode,
@@ -190,8 +175,10 @@ def summarize(results: list[dict[str, Any]], mode: str, dataset: str, top_k: int
         "top_k": top_k,
         "num_samples": n,
         "metric": metrics.most_common(1)[0][0] if metrics else "",
-        "accuracy": round(correct / n, 4) if n else 0.0,
-        "correct": correct,
+        "metric_kind": "binary" if is_binary else "continuous",
+        "mean_score": round(mean_score, 4),
+        "accuracy": round(primary, 4),
+        "correct": correct if is_binary else None,
         "empty_predictions": sum(1 for r in results if not r.get("extracted")),
         "per_sample": results,
     }
