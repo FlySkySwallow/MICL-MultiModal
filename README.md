@@ -1,11 +1,17 @@
 # MICL-MultiModal
 
-A portable data-preparation utility for **retrieval-augmented Multimodal In-Context Learning (MICL)** research. It converts four public multimodal datasets into a single, unified JSONL schema that can be consumed directly by a MICL retriever and a vision–language model.
+A portable toolkit for **retrieval-augmented Multimodal In-Context Learning (MICL)** research. It (1) converts four public multimodal datasets into a unified JSONL schema, and (2) provides a task-aware evaluation framework for zero-shot vision–language inference on those datasets.
 
 ## What this repository provides
 
 - `prepare_data.py` — a **self-contained** converter (no external project modules required). It extracts the raw ZIP archives once, then converts the local files into JSONL. Multi-volume archives are supported.
+- `scripts/eval_zero_shot.py` — evaluation framework + **zero-shot baseline** on the four datasets. Loads the VLM once (4-bit NF4), samples a fixed number of queries per dataset with a fixed seed, scores predictions with dataset-appropriate metrics, and writes per-dataset JSON plus an aggregate baseline table.
+- `src/` — scoring and prompt modules used by the evaluator:
+  - `metrics.py` — task-aware answer extraction and scoring (pure Python, unit-testable without a GPU).
+  - `prompt.py` — zero-shot message construction (one image + question, real chat template).
+  - `clip_scorer.py` — CLIP image–text cosine used for Flickr30k caption scoring.
 - `datasets/` — local directory for raw downloads (not tracked by git).
+- `results/` — evaluation outputs (not tracked by git).
 
 The converter supports four datasets:
 
@@ -112,6 +118,85 @@ Each dataset produces `demos.jsonl` (retrieval pool) and `eval.jsonl` (evaluatio
 | `answers` | List of acceptable answers (e.g. 5 captions for Flickr30k) |
 | `task_type` | `classification` / `vqa` / `caption` / subject name |
 | `source` | Source dataset name |
+
+## Zero-shot evaluation
+
+The evaluator consumes the W1 output layout (`<data-root>/<dataset>/{eval.jsonl,demos.jsonl,images/}`) and runs **zero-shot inference only** (no in-context demos, no retrieval). This is the first evaluation milestone; retrieval-augmented modes can be layered on later using the same scoring interface.
+
+### Why metrics differ per dataset
+
+A single exact-match metric would be wrong here. Each dataset gets a task-appropriate scorer:
+
+| Dataset | Prompt instruction | Prediction extraction | Metric |
+|---|---|---|---|
+| ScienceQA | answer with option text only | option letter / option text | normalized exact-match |
+| VQAv2 | **answer with a short phrase** | strip prefix; collapse leading yes/no clauses | normalized exact-match over multiple references |
+| CIFAR-100 | answer with the class name only | keep descriptive sentence | class-token recall (all class-name tokens present) |
+| Flickr30k | describe in one sentence | full caption | CLIP image–text cosine vs. best reference (falls back to token-F1 if CLIP is unavailable) |
+
+> The short-answer instruction matters: without it, VQAv2 predictions become
+> full descriptive sentences ("The brown thing appears to be...") while the
+> references are short phrases ("pepper"), so exact-match scores 0 even when
+> the answer is semantically present. This was verified empirically (0.00 →
+> 0.65 on a 20-sample probe after adding the instruction).
+
+### Install
+
+```bash
+pip install torch transformers accelerate bitsandbytes qwen-vl-utils pillow numpy
+```
+
+A CUDA GPU is expected for the 7B model (4-bit NF4). CLIP is only loaded when Flickr30k is evaluated.
+
+### Run
+
+```bash
+# Four datasets, 60 fixed-seed queries each, one model load
+python scripts/eval_zero_shot.py \
+  --data-root D:/path/to/output \
+  --checkpoint /path/to/Qwen2.5-VL-7B-Instruct \
+  --datasets scienceqa vqav2 flickr30k cifar100 \
+  --num-samples 60 \
+  --output-dir D:/path/to/results/zero_shot
+```
+
+Smoke test without loading the model (validates data loading, sampling, and scoring; uses gold answers as predictions):
+
+```bash
+python scripts/eval_zero_shot.py \
+  --data-root D:/path/to/output --dry-run --num-samples 10
+```
+
+### Arguments
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--data-root` | required | Root holding `<dataset>/eval.jsonl` |
+| `--checkpoint` | `Qwen/Qwen2.5-VL-7B-Instruct` | VLM weights (local dir or HF id) |
+| `--datasets` | all four | Subset to evaluate |
+| `--num-samples` | `60` | Queries per dataset, fixed-seed sampled; `0` = all |
+| `--max-new-tokens` | `48` | Generation budget |
+| `--seed` | `42` | Sampling seed |
+| `--output-dir` | `./results/zero_shot` | Where JSON + Markdown tables are written |
+| `--clip-model` | local CLIP cache / HF id | CLIP weights for Flickr30k scoring |
+| `--dry-run` | off | Skip model load; feed gold answers as predictions |
+
+### Outputs
+
+For each dataset: `zero_shot_<dataset>.json` (accuracy + per-sample predictions/scores), plus `baseline_table.json` and `baseline_table.md` aggregating all four. Raw data, model weights, and generated outputs are git-ignored.
+
+### Baseline results
+
+Zero-shot baseline on the four datasets. Setup: Qwen2.5-VL-7B-Instruct (4-bit NF4), 200 queries per dataset sampled with seed 42, `max_new_tokens=48`. No in-context demos and no retrieval are used. All datasets produced zero empty predictions.
+
+| Dataset | Metric | Accuracy | Correct / N |
+|---|---|---:|---:|
+| ScienceQA | normalized exact-match | 0.8700 | 174 / 200 |
+| VQAv2 | normalized exact-match | 0.8150 | 163 / 200 |
+| Flickr30k | CLIP image–text cosine | 0.9650 | 193 / 200 |
+| CIFAR-100 | class-token recall | 0.3650 | 73 / 200 |
+
+CIFAR-100 is the hardest zero-shot case (100 fine-grained classes, 0.365); this is the task where retrieval-augmented in-context learning is expected to help most. Flickr30k scores highest because its metric measures caption–image alignment rather than exact string match.
 
 ## License
 

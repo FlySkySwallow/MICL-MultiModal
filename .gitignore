@@ -3,6 +3,7 @@ datasets/*
 
 # Generated output
 output/
+results/
 
 # Python
 __pycache__/
