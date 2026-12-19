@@ -1,16 +1,20 @@
 # MICL-MultiModal
 
-A portable toolkit for **retrieval-augmented Multimodal In-Context Learning (MICL)** research. It (1) converts four public multimodal datasets into a unified JSONL schema, and (2) provides a task-aware evaluation framework for zero-shot vision–language inference on those datasets.
+A portable toolkit for **retrieval-augmented Multimodal In-Context Learning (MICL)** research. It (1) converts four public multimodal datasets into a unified JSONL schema, (2) provides a task-aware evaluation framework for zero-shot vision–language inference, and (3) evaluates retrieval-augmented MICL with a k ablation (zero-shot vs. retrieved in-context demos).
 
 ## What this repository provides
 
 - `prepare_data.py` — a **self-contained** converter (no external project modules required). It extracts the raw ZIP archives once, then converts the local files into JSONL. Multi-volume archives are supported.
 - `scripts/eval_zero_shot.py` — evaluation framework + **zero-shot baseline** on the four datasets. Loads the VLM once (4-bit NF4), samples a fixed number of queries per dataset with a fixed seed, scores predictions with dataset-appropriate metrics, and writes per-dataset JSON plus an aggregate baseline table.
 - `scripts/rescore_flickr_cider.py` — recomputes CIDEr from saved predictions without reloading the 7B (useful when changing only the caption metric).
-- `src/` — scoring and prompt modules used by the evaluator:
+- `scripts/eval_k_ablation.py` — **retrieval-augmented MICL** evaluation: zero-shot (`none`) vs. CLIP-retrieved in-context demos (`retrieve`), with a k ablation over `k∈{1,2,4,8}` on all four datasets.
+- `scripts/plot_curves.py` — plots accuracy–k (CIDEr–k for Flickr30k) curves and the task-spectrum (net gain Δ vs. task openness) figure from the ablation table.
+- `scripts/summarize_w3.py` — aggregates all per-cell results into `metrics.md`: two-mode comparison, full k table, and none→retrieve flip cases.
+- `src/` — scoring, prompt, and retrieval modules used by the evaluators:
   - `metrics.py` — task-aware answer extraction and scoring (pure Python, unit-testable without a GPU).
-  - `prompt.py` — zero-shot message construction (one image + question, real chat template).
+  - `prompt.py` — zero-shot and multi-image ICL message construction (real chat template).
   - `cider.py` — CIDEr caption scorer (1–4-gram TF-IDF cosine, pure Python, no Java dependency).
+  - `retriever.py` — demo retriever: CLIP image + MiniLM text cosine top-k (0.7/0.3), `.npy` index cache.
 - `datasets/` — local directory for raw downloads (not tracked by git).
 - `results/` — evaluation outputs (not tracked by git).
 
@@ -34,11 +38,30 @@ After downloading, place the ZIP files (or extracted directories) under `dataset
 
 ## Installation
 
+Dependencies are grouped by workflow — install only what the stage you need requires. Python 3.10+ is recommended throughout.
+
+| Workflow | Command | Needed for |
+|---|---|---|
+| Data preparation | `pip install pandas pyarrow pillow` | `prepare_data.py` (`pandas + pyarrow` only for the ScienceQA parquet reader; `pillow` for image decode/dedupe) |
+| VLM evaluation | `pip install torch transformers accelerate bitsandbytes qwen-vl-utils pillow numpy sentence-transformers` | `eval_zero_shot.py`, `eval_k_ablation.py`, `rescore_flickr_cider.py` (7B 4-bit NF4 inference + scoring) |
+| Sentence encoder (default) | included above | `eval_k_ablation.py` uses `sentence-transformers/all-MiniLM-L6-v2` by default for question text (0.7 image + 0.3 text) |
+| Plotting | `pip install matplotlib` | `plot_curves.py` (CPU only; any Python env with matplotlib works) |
+
+Install everything at once if you plan to run the full pipeline:
+
 ```bash
-pip install pandas pyarrow pillow
+pip install pandas pyarrow pillow numpy \
+  torch transformers accelerate bitsandbytes qwen-vl-utils \
+  sentence-transformers matplotlib
 ```
 
-Python 3.10+ recommended. GPU is **not** required — the script reads archives/parquet files, decodes images and writes JSONL.
+Notes:
+
+- The default sentence encoder (`sentence-transformers/all-MiniLM-L6-v2`) is downloaded from HuggingFace on first use. In an offline environment, set `SENTENCE_TRANSFORMERS_LOCAL_MODEL=/path/to/local/snapshot` and the retriever will load that snapshot instead.
+- The CLIP retriever uses HuggingFace **`transformers.CLIPModel` / `CLIPProcessor`** (already covered by the VLM evaluation line). **`open-clip-torch` is not needed.**
+- CIDEr scoring is pure Python (lowercase + contraction-splitting tokenizer). **No Java / CoreNLP / PTBTokenizer dependency.**
+- `--dry-run` modes need **none** of the model dependencies: they skip both the 7B and CLIP, and feed gold answers as predictions to validate the data/scoring/plotting scaffolding on CPU.
+- A CUDA GPU is expected for real 7B inference (`device_map="auto"`, 4-bit NF4). Data preparation and plotting are CPU-only.
 
 ## Data layout
 
@@ -53,6 +76,9 @@ MICL-MultiModal/
 │   ├── Flickr30k/       # Flickr30k.zip.001 / .002
 │   └── CIFAR-100/       # CIFAR-100.zip
 │   # each <name>/_extracted/ is created by the script (NOT tracked by git)
+├── scripts/             # eval_zero_shot.py, eval_k_ablation.py,
+│                        # rescore_flickr_cider.py, plot_curves.py
+├── src/                 # metrics.py, prompt.py, cider.py, retriever.py
 └── output/              # generated, NOT tracked by git
     ├── scienceqa/{demos.jsonl, eval.jsonl, images/}
     ├── vqav2/{demos.jsonl, eval.jsonl, images/}
@@ -60,9 +86,9 @@ MICL-MultiModal/
     └── cifar100/{demos.jsonl, eval.jsonl, images/}
 ```
 
-> **Note:** Raw datasets are large (several GB) and are **not** included in this repository. Download them from the Baidu Netdisk link above and place them under `datasets/<name>/`. The `.gitignore` excludes `datasets/` and `output/` so no large files or generated artifacts are committed.
+> **Note:** Raw datasets are large (several GB) and are **not** included in this repository. Download them from the Baidu Netdisk link above and place them under `datasets/<name>/`. The `.gitignore` excludes `datasets/`, `output/` and `results/` so no large files or generated artifacts are committed.
 
-## Usage
+## Data preparation
 
 ```bash
 # Convert one dataset (uses ./datasets/<name> by default)
@@ -82,17 +108,7 @@ python prepare_data.py --dataset vqav2 \
 python prepare_data.py --dataset vqav2 --root /path/to/extracted --no-extract
 ```
 
-### Arguments
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `--dataset` | `all` | One of `scienceqa`, `vqav2`, `flickr30k`, `cifar100`, `all` |
-| `--root` | `./datasets/<name>` | Override the raw dataset root for a single dataset |
-| `--out-root` | `./output` | Output directory |
-| `--max-samples` | unlimited | Cap the number of samples (for smoke tests) |
-| `--eval-ratio` | `0.2` | Fraction of samples reserved for evaluation |
-| `--seed` | `42` | Shuffle seed for reproducible demo/eval splits |
-| `--no-extract` | off | Skip extraction; read directly from an already-extracted directory |
+(Argument reference: [Script arguments](#script-arguments) → `prepare_data.py`.)
 
 ## Output format
 
@@ -120,9 +136,12 @@ Each dataset produces `demos.jsonl` (retrieval pool) and `eval.jsonl` (evaluatio
 | `task_type` | `classification` / `vqa` / `caption` / subject name |
 | `source` | Source dataset name |
 
-## Zero-shot evaluation
+## Evaluation
 
-The evaluator consumes the W1 output layout (`<data-root>/<dataset>/{eval.jsonl,demos.jsonl,images/}`) and runs **zero-shot inference only** (no in-context demos, no retrieval). This is the first evaluation milestone; retrieval-augmented modes can be layered on later using the same scoring interface.
+The evaluators consume the W1 output layout (`<data-root>/<dataset>/{eval.jsonl,demos.jsonl,images/}`). Two milestones share the **same fixed-seed query set and the same task-aware metrics**, so any difference is attributable to the retrieved demos:
+
+1. **Zero-shot baseline** — one image + question, no demos (`eval_zero_shot.py`).
+2. **Retrieval-augmented MICL + k ablation** — zero-shot (`none`, k=0) vs. top-k CLIP demos prepended to the prompt (`retrieve`), `k∈{1,2,4,8}` (`eval_k_ablation.py`).
 
 ### Why metrics differ per dataset
 
@@ -149,15 +168,7 @@ A single exact-match metric would be wrong here. Each dataset gets a task-approp
 > Scores are reported on a 0–1 scale and are not expected to be numerically
 > identical to `pycocoevalcap` output.
 
-### Install
-
-```bash
-pip install torch transformers accelerate bitsandbytes qwen-vl-utils pillow numpy
-```
-
-A CUDA GPU is expected for the 7B model (4-bit NF4). Caption scoring is pure Python; no external caption scorer or CLIP model is loaded.
-
-### Run
+### Zero-shot baseline
 
 ```bash
 # Four datasets, 60 fixed-seed queries each, one model load
@@ -176,7 +187,24 @@ python scripts/eval_zero_shot.py \
   --data-root D:/path/to/output --dry-run --num-samples 10
 ```
 
-To change only the Flickr30k caption metric on an existing run (no 7B reload):
+(Argument reference: [Script arguments](#script-arguments) → `eval_zero_shot.py`.)
+
+**Outputs.** For each dataset: `zero_shot_<dataset>.json` (per-sample predictions/scores plus summary), plus `baseline_table.json` and `baseline_table.md` aggregating all four. In the table, **Score** is the mean per-sample metric; for binary metrics it equals accuracy and `Correct / N` is the hit count. For CIDEr, `Correct / N` is not applicable (`—`). Raw data, model weights, and generated outputs are git-ignored.
+
+**Baseline results.** Qwen2.5-VL-7B-Instruct (4-bit NF4), 200 queries per dataset sampled with seed 42, `max_new_tokens=48`. No in-context demos and no retrieval. All datasets produced zero empty predictions.
+
+| Dataset | Metric | Score | Correct / N |
+|---|---|---:|---:|
+| ScienceQA | normalized exact-match | 0.8700 | 174 / 200 |
+| VQAv2 | normalized exact-match | 0.8150 | 163 / 200 |
+| Flickr30k | CIDEr | 0.1022 | — |
+| CIFAR-100 | class-token recall | 0.3900 | 73 / 200 |
+
+Score is the mean per-sample metric. For CIFAR-100, mean token recall (0.3900) differs from the strict all-tokens-present accuracy (0.3650 = 73/200). CIFAR-100 is the hardest zero-shot case (100 fine-grained classes); this is the task where retrieval-augmented in-context learning is expected to help most. Flickr30k now uses CIDEr instead of CLIP image–text cosine: the previous 0.965 was a cosine-alignment score and is **not comparable** to the CIDEr value above.
+
+### Rescoring Flickr30k only
+
+To change the Flickr30k caption metric on an existing run without reloading the 7B (the saved result keeps `pred_raw` + `id`; the script rebuilds the same 5 reference captions with the same seed):
 
 ```bash
 python scripts/rescore_flickr_cider.py \
@@ -185,7 +213,82 @@ python scripts/rescore_flickr_cider.py \
   --output-dir D:/path/to/results/zero_shot_cider
 ```
 
-### Arguments
+(Argument reference: [Script arguments](#script-arguments) → `rescore_flickr_cider.py`.)
+
+### Retrieval-augmented MICL + k ablation
+
+Two modes only: **zero-shot** (`none`, k=0) and **retrieval-augmented in-context learning** (`retrieve`, top-k demos prepended to the prompt). The default retrieval policy is **uniform across all four datasets**:
+
+| Dataset | Retrieval similarity (default) | image weight |
+|---|---|---:|
+| CIFAR-100 | 0.7 × CLIP image + 0.3 × MiniLM text cosine | `0.7` |
+| Flickr30k | 0.7 × CLIP image + 0.3 × MiniLM text cosine | `0.7` |
+| ScienceQA | 0.7 × CLIP image + 0.3 × MiniLM text cosine | `0.7` |
+| VQAv2 | 0.7 × CLIP image + 0.3 × MiniLM text cosine | `0.7` |
+
+CIFAR-100 / Flickr30k use fixed-question templates, so their text cosine is constant and 0.7/0.3 reduces to image-only ranking.
+
+Image and text are encoded into **separate** indices (different embedding spaces) and their cosine scores are fused at query time; both are L2-normalized. The demo pool is encoded **once** at `k=max(ks)` and cached as `.npy` (fingerprint includes the pool content, text model and image weight); smaller k values are truncations of the same ranking, so no re-encoding is needed. This matters for VQAv2, whose demo pool has ~171k entries.
+
+```bash
+python scripts/eval_k_ablation.py \
+  --data-root D:/path/to/output/_full_all \
+  --checkpoint /path/to/Qwen2.5-VL-7B-Instruct \
+  --datasets scienceqa vqav2 flickr30k cifar100 \
+  --ks 1 2 4 8 --num-samples 200 --seed 42 \
+  --output-dir D:/path/to/results/w3
+
+python scripts/plot_curves.py \
+  --table D:/path/to/results/w3/ablation_table.json \
+  --output-dir D:/path/to/results/w3/figures
+
+python scripts/summarize_w3.py \
+  --result-dir D:/path/to/results/w3
+```
+
+CPU dry-run (no 7B, no CLIP index; sequential demos keep the scaffolding testable — predictions are gold answers, so scores are not meaningful):
+
+```bash
+python scripts/eval_k_ablation.py --data-root D:/path/to/output/_full_all \
+  --datasets scienceqa vqav2 flickr30k cifar100 --ks 1 2 4 8 --num-samples 10 --dry-run
+```
+
+To force CLIP onto the CPU in a real run (e.g. no free GPU), pass `--device cpu`; note the 7B model itself still needs CUDA via `device_map="auto"`.
+
+If the repo id cannot be reached offline, set `SENTENCE_TRANSFORMERS_LOCAL_MODEL` to a local snapshot path; the retriever loads that snapshot instead.
+
+(Argument reference: [Script arguments](#script-arguments) → `eval_k_ablation.py` / `plot_curves.py`.)
+
+**Outputs.** Per `(dataset, mode, k)` cell: `<dataset>_none.json` and `<dataset>_retrieve_k<k>.json` (per-sample predictions, demo ids, image counts, and summary). Aggregate: `ablation_table.json` / `.md` with a `delta = retrieve − none` column. Figures: `k_curve_<dataset>.png`, `k_curve_combined.png`, and `task_spectrum_k4.png`. `summarize_w3.py` additionally writes `metrics.md` with the two-mode comparison, the full k table, and none→retrieve flip cases.
+
+**Results.** Qwen2.5-VL-7B-Instruct (4-bit NF4), the same 200 fixed-seed queries and seed-42 split as the zero-shot baseline, `k∈{1,2,4,8}`. Scores are accuracy for the three classification/VQA datasets and CIDEr for Flickr30k. Retrieval uses the default 0.7 image + 0.3 MiniLM text policy on all four datasets.
+
+| Dataset | Metric | none (k=0) | best retrieve | best k | Δ (best − none) |
+|---|---|---:|---:|---:|---:|
+| ScienceQA | exact-match | 0.8700 | **0.9050** | 8 | +0.0350 |
+| VQAv2 | exact-match | 0.8150 | **0.8800** | 4 | +0.0650 |
+| CIFAR-100 | class-token recall | 0.3900 | **0.7600** | 8 | +0.3700 |
+| Flickr30k | CIDEr | 0.1022 | **0.1122** | 2 | +0.0100 |
+
+Retrieval helps most on the closed-label task (CIFAR-100 improves monotonically with k), then short-answer VQA and multiple-choice ScienceQA; open-ended captioning gains only marginally. On CIFAR-100 / Flickr30k the question is a fixed template, so the text cosine is constant and 0.7/0.3 is equivalent to image-only ranking. The full per-k table, figures, and per-sample flip cases are in `results/w3/metrics.md` (generated, git-ignored).
+
+## Script arguments
+
+All flags for every entry point, in one place. Defaults reflect the current code; `0` for `--num-samples` means "all samples".
+
+### prepare_data.py
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--dataset` | `all` | One of `scienceqa`, `vqav2`, `flickr30k`, `cifar100`, `all` |
+| `--root` | `./datasets/<name>` | Override the raw dataset root for a single dataset |
+| `--out-root` | `./output` | Output directory |
+| `--max-samples` | unlimited | Cap the number of samples (for smoke tests) |
+| `--eval-ratio` | `0.2` | Fraction of samples reserved for evaluation |
+| `--seed` | `42` | Shuffle seed for reproducible demo/eval splits |
+| `--no-extract` | off | Skip extraction; read directly from an already-extracted directory |
+
+### eval_zero_shot.py
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -198,22 +301,51 @@ python scripts/rescore_flickr_cider.py \
 | `--output-dir` | `./results/zero_shot` | Where JSON + Markdown tables are written |
 | `--dry-run` | off | Skip model load; feed gold answers as predictions |
 
-### Outputs
+### eval_k_ablation.py
 
-For each dataset: `zero_shot_<dataset>.json` (per-sample predictions/scores plus summary), plus `baseline_table.json` and `baseline_table.md` aggregating all four. In the table, **Score** is the mean per-sample metric; for binary metrics it equals accuracy and `Correct / N` is the hit count. For CIDEr, `Correct / N` is not applicable (`—`). Raw data, model weights, and generated outputs are git-ignored.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--data-root` | required | Root holding `<dataset>/{eval,demos}.jsonl` |
+| `--checkpoint` | `Qwen/Qwen2.5-VL-7B-Instruct` | VLM weights (local dir or HF id) |
+| `--datasets` | all four | Subset to evaluate |
+| `--ks` | `1 2 4 8` | k values for the retrieval ablation |
+| `--num-samples` | `200` | Queries per dataset; `0` = all |
+| `--max-new-tokens` | `48` | Generation budget |
+| `--seed` | `42` | Sampling seed (shared with the zero-shot baseline) |
+| `--max-demos` | `20000` | Demo-pool cap (used for large pools like VQAv2) |
+| `--clip-model` | `openai/clip-vit-base-patch32` | CLIP model path or HF id (loaded via transformers) |
+| `--text-model` | `sentence-transformers/all-MiniLM-L6-v2` | Sentence encoder for question text (score-level fusion); pass `''` to fall back to the CLIP text tower (old W3 feature-level fusion) |
+| `--image-weight` | `0.7` | Image weight (0.7 image + 0.3 text, default on all datasets); image/text indices are weight-independent and cached across weights |
+| `--device` | auto | Force CLIP / text-encoder device (`cpu` / `cuda`) |
+| `--output-dir` | `./results/w3` | Where per-cell JSON + aggregate tables are written |
+| `--dry-run` | off | Skip 7B/CLIP load; feed gold answers as predictions |
+| `--skip-none` | off | Reuse an existing `<dataset>_none.json` instead of rerunning zero-shot |
 
-### Baseline results
+### rescore_flickr_cider.py
 
-Zero-shot baseline on the four datasets. Setup: Qwen2.5-VL-7B-Instruct (4-bit NF4), 200 queries per dataset sampled with seed 42, `max_new_tokens=48`. No in-context demos and no retrieval are used. All datasets produced zero empty predictions.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--data-root` | required | Root holding `<dataset>/eval.jsonl` |
+| `--result-json` | required | Old `zero_shot_flickr30k.json` to rescore |
+| `--output-dir` | required | New baseline output directory |
+| `--seed` | from result file | Override sampling seed used to rebuild references |
+| `--num-samples` | from result file | Override number of samples used to rebuild references |
 
-| Dataset | Metric | Score | Correct / N |
-|---|---|---:|---:|
-| ScienceQA | normalized exact-match | 0.8700 | 174 / 200 |
-| VQAv2 | normalized exact-match | 0.8150 | 163 / 200 |
-| Flickr30k | CIDEr | 0.1022 | — |
-| CIFAR-100 | class-token recall | 0.3900 | 73 / 200 |
+### plot_curves.py
 
-Score is the mean per-sample metric. For CIFAR-100, mean token recall (0.3900) differs from the strict all-tokens-present accuracy (0.3650 = 73/200). CIFAR-100 is the hardest zero-shot case (100 fine-grained classes); this is the task where retrieval-augmented in-context learning is expected to help most. Flickr30k now uses CIDEr instead of CLIP image–text cosine: the previous 0.965 was a cosine-alignment score and is **not comparable** to the CIDEr value above.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--table` | required | `ablation_table.json` from `eval_k_ablation.py` |
+| `--output-dir` | `results/w3/figures` | Figure output directory |
+| `--spectrum-k` | `4` | Which k to use for the task-spectrum Δ figure |
+
+### summarize_w3.py
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--result-dir` | required | `eval_k_ablation.py` output dir (holds `<ds>_*.json` + `ablation_table.json`) |
+| `--output` | `<result-dir>/metrics.md` | Report path |
+| `--primary-k` | `4` | k used for the flip-case analysis and the two-mode comparison column |
 
 ## License
 
