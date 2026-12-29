@@ -3,7 +3,10 @@ datasets/*
 
 # Generated output
 output/
+result/
 results/
+checkpoints/
+report/
 
 # Python
 __pycache__/

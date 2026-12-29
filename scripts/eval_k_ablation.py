@@ -99,7 +99,7 @@ def sample_queries(rows: list[dict[str, Any]], n: int, seed: int) -> list[dict[s
     return [rows[i] for i in idx]
 
 
-def load_vlm(checkpoint: str) -> tuple[Any, Any]:
+def load_vlm(checkpoint: str, *, device_map: Any = "auto") -> tuple[Any, Any]:
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
 
@@ -110,7 +110,7 @@ def load_vlm(checkpoint: str) -> tuple[Any, Any]:
         bnb_4bit_compute_dtype=torch.bfloat16,
     )
     model = AutoModelForImageTextToText.from_pretrained(
-        checkpoint, quantization_config=bnb, device_map="auto", trust_remote_code=True
+        checkpoint, quantization_config=bnb, device_map=device_map, trust_remote_code=True
     ).eval()
     processor = AutoProcessor.from_pretrained(checkpoint, trust_remote_code=True)
     return model, processor

@@ -1,0 +1,47 @@
+import unittest
+
+import torch
+
+from src.acticl.rl import LOSS_NORMALIZER, PolicyGroup, PolicyTurn, _append_sample, clipped_token_loss
+
+
+class ActICLRLTests(unittest.TestCase):
+    def test_clipping_keeps_gradients_only_on_the_correct_side(self):
+        logp = torch.tensor([1.3, 0.7, 1.3, 0.7, 1.0]).log().requires_grad_()
+        advantages = torch.tensor([1.0, -1.0, -1.0, 1.0, 1.0])
+        loss = clipped_token_loss(logp, torch.zeros_like(logp), advantages)
+        self.assertAlmostEqual(loss.item(), -1.2 - 0.7 + 1.3 + 0.8 - 1.0, places=6)
+        loss.backward()
+        torch.testing.assert_close(logp.grad, torch.tensor([0.0, 0.0, 1.3, -0.7, -1.0]))
+
+    def test_failed_trace_contributes_only_to_acquisition(self):
+        def record(committed, reward, scores):
+            return {
+                "query_id": "test", "requested": 4, "committed": committed, "reward": reward,
+                "steps": [{"output_tokens": 1}], "answer_candidates": [{"score": s} for s in scores],
+                "answering_tokens": {"candidate_outputs": [1, 1]} if committed else None,
+            }
+
+        turn = PolicyTurn({}, torch.tensor([7]), torch.tensor([-0.1]), "")
+        group = PolicyGroup.from_rollout(
+            [record(True, 1.0, [1.0, 1.0]), record(False, -1.0, [])],
+            [[turn], [turn]], [[turn, turn], []],
+        )
+        self.assertEqual(group.acquisition_advantages, [2.0, -2.0])
+        self.assertEqual(group.answering_advantages[1], [])
+        actual = [w * LOSS_NORMALIZER for _, w in group.weighted_turns(3)]
+        for value, expected in zip(actual, [1 / 3, -1 / 3, 0.05 / 12, 0.05 / 12], strict=True):
+            self.assertAlmostEqual(value, expected)
+
+    def test_teacher_forcing_masks_prompt_and_preserves_sampled_tokens(self):
+        prompt = {
+            "input_ids": torch.tensor([[4, 5]]), "attention_mask": torch.tensor([[1, 1]]),
+            "mm_token_type_ids": torch.tensor([[1, 0]]), "pixel_values": torch.ones((1, 2)),
+        }
+        turn = PolicyTurn(prompt, torch.tensor([7, 8]), torch.tensor([-1.0, -2.0]), "")
+        batch, labels = _append_sample(turn)
+        self.assertEqual(batch["input_ids"].tolist(), [[4, 5, 7, 8]])
+        self.assertEqual(batch["attention_mask"].tolist(), [[1, 1, 1, 1]])
+        self.assertEqual(batch["mm_token_type_ids"].tolist(), [[1, 0, 0, 0]])
+        self.assertIs(batch["pixel_values"], prompt["pixel_values"])
+        self.assertEqual(labels.tolist(), [[-100, -100, 7, 8]])

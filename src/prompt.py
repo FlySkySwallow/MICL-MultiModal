@@ -69,8 +69,9 @@ def build_icl_messages(
         parts.append({"type": "text", "text": f"Example {i}:"})
         parts.append({"type": "image", "image": demo["image_abs"]})
         ex_text = f"Question: {q}\nAnswer: {a}"
-        if instruction:
-            ex_text += f"\n({instruction})"
+        demo_instruction = _TASK_INSTRUCTION.get(demo.get("dataset", dataset), "")
+        if demo_instruction:
+            ex_text += f"\n({demo_instruction})"
         parts.append({"type": "text", "text": ex_text})
 
     # Query block: image first, then its question + answer prompt (same shape
