@@ -16,6 +16,13 @@ CLIP_WIDTH = 0.2
 LOSS_NORMALIZER = 8192
 
 
+def visual_input_token_ids(config):
+    fields = ("vision_start_token_id", "vision_end_token_id", "vision_token_id",
+              "image_token_id", "video_token_id")
+    values = (getattr(config, field, None) for field in fields)
+    return tuple(sorted({value for value in values if value is not None}))
+
+
 @dataclass
 class PolicyTurn:
     prompt: dict
@@ -51,19 +58,21 @@ class PolicyGroup:
         acq, ans = group_advantages([record["reward"] for record in records], scores)
         return cls(records, acquisition, answering, acq, ans)
 
-    def weighted_turns(self, minibatch_groups: int):
+    def weighted_turns(self, minibatch_groups: int, *, acquisition=True, answering=True):
         normalizer = minibatch_groups * LOSS_NORMALIZER
-        for turns, advantage in zip(self.acquisition, self.acquisition_advantages, strict=True):
-            for turn in turns:
-                if advantage:
-                    yield turn, advantage / (normalizer * K)
-        for turns, advantages in zip(self.answering, self.answering_advantages, strict=True):
-            for turn, advantage in zip(turns, advantages, strict=True):
-                if advantage:
-                    yield turn, advantage / (normalizer * K * M)
+        if acquisition:
+            for turns, advantage in zip(self.acquisition, self.acquisition_advantages, strict=True):
+                for turn in turns:
+                    if advantage:
+                        yield turn, advantage / (normalizer * K)
+        if answering:
+            for turns, advantages in zip(self.answering, self.answering_advantages, strict=True):
+                for turn, advantage in zip(turns, advantages, strict=True):
+                    if advantage:
+                        yield turn, advantage / (normalizer * K * M)
 
 
-def make_sampler(model, processor):
+def make_sampler(model, processor, visual_tokens):
     """Return the exact tokens and behavior log-probabilities from sampling."""
     from transformers import GenerationConfig
 
@@ -82,6 +91,7 @@ def make_sampler(model, processor):
                 bos_token_id=originals.bos_token_id, eos_token_id=eos, pad_token_id=pad,
                 do_sample=True, temperature=temperature, top_k=0, top_p=1.0,
                 max_new_tokens=limit, use_cache=True, return_dict_in_generate=True, output_scores=True,
+                suppress_tokens=list(visual_tokens),
             )
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 output = model.generate(
@@ -130,7 +140,7 @@ def _append_sample(turn: PolicyTurn):
     return inputs, labels
 
 
-def token_log_probabilities(model, turns, device, pad_token_id, temperature):
+def token_log_probabilities(model, turns, device, pad_token_id, temperature, visual_tokens):
     inputs, labels = zip(*[_append_sample(turn) for turn in turns], strict=True)
     padded = left_pad_inputs(inputs, pad_token_id)
     width = padded["input_ids"].shape[1]
@@ -144,6 +154,8 @@ def token_log_probabilities(model, turns, device, pad_token_id, temperature):
             logits_to_keep=positions.to(device), use_cache=False,
         )
         logits = output.logits[mask].float() / temperature
+        # Use the same text-only support as generate's suppression processor.
+        logits[:, list(visual_tokens)] = -torch.inf
         return logits.gather(1, targets[mask].unsqueeze(1)).squeeze(1) - torch.logsumexp(logits, dim=-1)
 
 
@@ -153,11 +165,11 @@ def clipped_token_loss(new_logp, old_logp, advantages):
     return -torch.minimum(ratio * advantages, clipped * advantages).sum()
 
 
-def backward_turns(model, weighted, device, pad_token_id, temperature, turn_batch_size):
+def backward_turns(model, weighted, device, pad_token_id, temperature, turn_batch_size, visual_tokens):
     total_loss, total_delta, n_tokens = 0.0, 0.0, 0
     for start in range(0, len(weighted), turn_batch_size):
         turns, advantages = zip(*weighted[start:start + turn_batch_size], strict=True)
-        current = token_log_probabilities(model, turns, device, pad_token_id, temperature)
+        current = token_log_probabilities(model, turns, device, pad_token_id, temperature, visual_tokens)
         behavior = torch.cat([turn.old_logp for turn in turns]).to(device)
         coefficients = current.new_tensor(advantages).repeat_interleave(
             torch.tensor([len(turn.tokens) for turn in turns], device=device)

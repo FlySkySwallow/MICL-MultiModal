@@ -21,7 +21,7 @@ from scripts.build_acticl_data import CLIP_PATH, load_prepared  # noqa: E402
 from scripts.eval_k_ablation import load_vlm  # noqa: E402
 from src.acticl.actions import Budgets  # noqa: E402
 from src.acticl.bank import BANK_FILE, BANK_METADATA, file_hash, read_jsonl  # noqa: E402
-from src.acticl.rl import K, M, PolicyGroup, backward_turns, make_sampler  # noqa: E402
+from src.acticl.rl import K, M, PolicyGroup, backward_turns, make_sampler, visual_input_token_ids  # noqa: E402
 from src.acticl.rollout import QwenBackend, RolloutJob, rollout_model_batch  # noqa: E402
 from src.acticl.similarity import ClipSimilarity, GoalSearch, clip_fingerprint  # noqa: E402
 from src.cider import build_context_from_rows  # noqa: E402
@@ -37,6 +37,9 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--sft-adapter", type=Path, default=ROOT / "checkpoints/acticl-sft-full")
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--resume-from", type=Path,
+                   help="Seed a new run from a saved RL adapter and optimizer state, allowing a new learning rate")
+    p.add_argument("--ablation", choices=("without_acquisition", "without_answering", "joint_control", "rl_only"))
     p.add_argument("--acticl-dir", type=Path, default=ROOT / "data/acticl")
     p.add_argument("--data-root", type=Path, default=ROOT / "output")
     p.add_argument("--cache-dir", type=Path, default=ROOT / "data/acticl_cache")
@@ -56,6 +59,8 @@ def parse_args():
         p.error("Training limits must be positive")
     if not 0 < args.temperature <= 2 or not 0 < args.lr < 1:
         p.error("Expected positive sampling temperature and learning rate")
+    if args.ablation and args.resume_from:
+        p.error("Ablations start fresh and only resume their own saved checkpoints")
     return args
 
 
@@ -176,13 +181,32 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
         "world_size": world, "groups_per_update": groups_per_update,
         "updates_per_rollout": args.updates_per_rollout, "turn_batch_size": args.turn_batch_size,
         "rollout_batch_size": args.rollout_batch_size, "k": K, "m": M,
+        "suppress_visual_input_tokens": True,
     }
+    if args.ablation:
+        config["ablation"] = args.ablation
+    if args.ablation == "rl_only":
+        del config["sft_sha256"]
+        config["lora_config_sha256"] = file_hash(args.sft_adapter / "adapter_config.json")
     progress = args.output / "progress"
     snapshots = sorted(progress.glob("step-*/state.pt"))
-    start = snapshots[-1] if snapshots else None
+    seeding = not snapshots and args.resume_from is not None
+    start = snapshots[-1] if snapshots else (args.resume_from / "state.pt" if seeding else None)
     saved = torch.load(start, map_location="cpu", weights_only=True) if start else None
-    if saved is not None and saved["config"] != config:
-        raise ValueError(f"Resume settings or frozen data changed: {start}")
+    recovery = None
+    if saved is not None:
+        previous = saved["config"]
+        recovery = saved.get("recovery")
+        comparable = previous
+        if seeding:
+            comparable = {**previous, "lr": args.lr, "suppress_visual_input_tokens": True}
+            recovery = {
+                "checkpoint": str(start.parent.resolve()),
+                "updates": len(saved["updates"]),
+                "previous_lr": previous["lr"],
+            }
+        if comparable != config:
+            raise ValueError(f"Resume settings or frozen data changed: {start}")
     updates = [] if saved is None else saved["updates"]
     cursor = 0 if saved is None else saved["queries_consumed"]
     past_peaks = [0.0] * world if saved is None else saved["peaks"]
@@ -197,7 +221,15 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
     base, processor = load_vlm(checkpoint, device_map={"": device.index})
     base = prepare_kbit(base, use_gradient_checkpointing=True,
                         gradient_checkpointing_kwargs={"use_reentrant": False})
-    model = peft_model.from_pretrained(base, start.parent if start else args.sft_adapter, is_trainable=True)
+    fresh_base = start is None and args.ablation == "rl_only"
+    if fresh_base:
+        from peft import LoraConfig, get_peft_model
+
+        lora = LoraConfig.from_pretrained(args.sft_adapter)
+        lora.inference_mode = False
+        model = get_peft_model(base, lora)
+    else:
+        model = peft_model.from_pretrained(base, start.parent if start else args.sft_adapter, is_trainable=True)
     # Teacher-forced training and sampled behavior need the same policy.
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
@@ -207,14 +239,25 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
             or any(".language_model.layers." not in name or ".lora_" not in name for name, _ in parameters)):
         raise RuntimeError("Trainable parameters must match the SFT language-side LoRA")
     trainable = [p for _, p in parameters]
+    if fresh_base and world > 1:
+        with torch.no_grad():
+            for parameter in trainable:
+                dist.broadcast(parameter, src=0)
     optimizer = optimizer_class(trainable, lr=args.lr, weight_decay=0.0)
     if saved is not None:
         optimizer.load_state_dict(saved["optimizer"])
+        for group in optimizer.param_groups:
+            group["lr"] = args.lr
         torch.set_rng_state(saved["rank_rng"][rank][0])
         torch.cuda.set_rng_state(saved["rank_rng"][rank][1], device)
         del saved
+    elif args.ablation:
+        torch.manual_seed(args.seed + rank)
     backend = QwenBackend(processor, model)
-    raw_sampler = make_sampler(model, processor)
+    visual_tokens = visual_input_token_ids(model.config)
+    if not visual_tokens:
+        raise RuntimeError("Expected the visual input tokens in the model configuration")
+    raw_sampler = make_sampler(model, processor, visual_tokens)
     pad_token_id = processor.tokenizer.pad_token_id
 
     def sampler(inputs, token_limit, *, temperature):
@@ -247,7 +290,7 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
                 torch.save({
                     "config": config, "queries_consumed": cursor, "updates": updates,
                     "optimizer": optimizer.state_dict(), "rank_rng": ranking,
-                    "peaks": [row[2] for row in ranking],
+                    "peaks": [row[2] for row in ranking], "recovery": recovery,
                 }, staged / "state.pt")
                 staged.rename(progress / name)
             report = {
@@ -255,6 +298,7 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
                 "updates_completed": len(updates), "updates": updates,
                 "peak_allocated_per_rank_gib": [row[2] for row in ranking],
                 "target_reached": len(updates) >= args.max_updates or cursor == 8000,
+                "recovery": recovery,
             }
             staged_report = args.output / ".training.json.tmp"
             staged_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -266,8 +310,10 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
         last_checkpoint = len(updates)
 
     if rank == 0:
-        LOG.info("Starting at update %d with %d ranks, K=%d M=%d, %d groups per update, %d updates per rollout",
-                 len(updates), world, K, M, groups_per_update, args.updates_per_rollout)
+        LOG.info("Starting at update %d with %d ranks, K=%d M=%d, %d groups per update, %d updates per rollout, LR %.3g",
+                 len(updates), world, K, M, groups_per_update, args.updates_per_rollout, args.lr)
+        if args.ablation:
+            LOG.info("Ablation configuration: %s", args.ablation)
     torch.cuda.reset_peak_memory_stats(device)
     span = groups_per_update * args.updates_per_rollout
     for start_at in range(0, len(queries), span):
@@ -286,13 +332,27 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
         for minibatch, rank_queries in zip(minibatches, local, strict=True):
             current_groups = groups[offset:offset + len(rank_queries)]
             offset += len(rank_queries)
-            weighted = [pair for group in current_groups for pair in group.weighted_turns(len(minibatch))]
+            stats = dict(zip(COUNTERS, reduce(rollout_counters(current_groups)), strict=True))
+            recent = updates[-5:] + [stats]
+            calls = sum(item["calls"] for item in recent)
+            rejected = sum(item["rejected_calls"] for item in recent)
+            if not args.ablation and len(recent) == 6 and calls and rejected / calls > 0.25:
+                raise RuntimeError(
+                    f"Tool-call rejection rate over six updates exceeded 25% at update {len(updates) + 1}: "
+                    f"{int(rejected)}/{int(calls)}"
+                )
+            weighted = [
+                pair for group in current_groups for pair in group.weighted_turns(
+                    len(minibatch), acquisition=args.ablation != "without_acquisition",
+                    answering=args.ablation != "without_answering",
+                )
+            ]
             turn_batch = args.turn_batch_size
             while True:
                 optimizer.zero_grad(set_to_none=True)
                 try:
                     loss, delta, n_tokens = backward_turns(
-                        model, weighted, device, pad_token_id, args.temperature, turn_batch
+                        model, weighted, device, pad_token_id, args.temperature, turn_batch, visual_tokens
                     )
                 except torch.OutOfMemoryError:
                     optimizer.zero_grad(set_to_none=True)
@@ -310,37 +370,46 @@ def run(args, torch, dist, rank, world, device, optimizer_class, peft_model, pre
                 torch.cuda.empty_cache()
                 if rank == 0:
                     LOG.warning("Retrying the current update at one turn per forward")
-            if not math.isfinite(loss) or not math.isfinite(delta) or n_tokens == 0:
-                raise RuntimeError("No finite nonzero-advantage token signal in this update")
-            if world > 1:
-                gradient = torch.cat([
-                    torch.zeros_like(p).reshape(-1) if p.grad is None else p.grad.reshape(-1) for p in trainable
-                ])
-                dist.all_reduce(gradient)
-                for p, value in zip(trainable, gradient.split([p.numel() for p in trainable]), strict=True):
-                    p.grad = value.view_as(p)
-                del gradient
-            norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0).item()
-            if not math.isfinite(norm):
-                raise RuntimeError("Nonfinite joint RL gradient")
-            optimizer.step()
-            stats = dict(zip(COUNTERS, reduce(rollout_counters(current_groups)), strict=True))
+            if not math.isfinite(loss) or not math.isfinite(delta):
+                raise RuntimeError("Nonfinite RL loss or likelihood ratio")
+            norm = logprob_delta = 0.0
+            # With one loss removed, a whole minibatch can have zero active advantage.
+            if n_tokens:
+                if world > 1:
+                    gradient = torch.cat([
+                        torch.zeros_like(p).reshape(-1) if p.grad is None else p.grad.reshape(-1) for p in trainable
+                    ])
+                    dist.all_reduce(gradient)
+                    for p, value in zip(trainable, gradient.split([p.numel() for p in trainable]), strict=True):
+                        p.grad = value.view_as(p)
+                    del gradient
+                norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0).item()
+                if not math.isfinite(norm):
+                    raise RuntimeError("Nonfinite joint RL gradient")
+                optimizer.step()
+                logprob_delta = delta / n_tokens
+            elif not args.ablation:
+                raise RuntimeError("No nonzero-advantage token signal in this update")
+            elif rank == 0:
+                LOG.info("No active advantage at update %d; consumed the batch without an optimizer step",
+                         len(updates) + 1)
             cursor += len(minibatch)
             updates.append({
                 **stats, "update": len(updates) + 1, "queries": len(minibatch),
                 "rollout_start_update": step, "trajectories": len(minibatch) * K,
                 "loss": loss, "gradient_norm": norm, "nonzero_advantage_tokens": int(n_tokens),
-                "mean_abs_logprob_delta": delta / n_tokens,
+                "mean_abs_logprob_delta": logprob_delta,
                 "cost_scale": min(1.0, max(0.0, (step - 100) / 100)),
                 "turn_batch_size": turn_batch,
             })
             if rank == 0:
-                LOG.info("Update %d/%d: commit %d/%d, acquisition signal %d/%d, answer signal %d, "
+                LOG.info("Update %d/%d: commit %d/%d, nonempty %d, rejected %d/%d, acquisition signal %d/%d, answer signal %d, "
                          "reward %.3f, loss %.6f, grad %.5f, logp delta %.4f, rollout/update %.1fs",
                          len(updates), args.max_updates, stats["committed"], len(minibatch) * K,
+                         stats["nonempty_commits"], stats["rejected_calls"], stats["calls"],
                          stats["acquisition_signal_groups"], len(minibatch),
                          stats["answer_signal_trajectories"],
-                         stats["reward_sum"] / (len(minibatch) * K), loss, norm, delta / n_tokens,
+                         stats["reward_sum"] / (len(minibatch) * K), loss, norm, logprob_delta,
                          time.monotonic() - collected_at)
         if (last_checkpoint == 0 or len(updates) - last_checkpoint >= args.save_every
                 or len(updates) >= args.max_updates or cursor == 8000):

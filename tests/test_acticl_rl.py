@@ -1,8 +1,14 @@
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from src.acticl.rl import LOSS_NORMALIZER, PolicyGroup, PolicyTurn, _append_sample, clipped_token_loss
+from src.acticl.rl import (
+    LOSS_NORMALIZER, PolicyGroup, PolicyTurn, _append_sample, clipped_token_loss,
+    make_sampler, token_log_probabilities, visual_input_token_ids,
+)
 
 
 class ActICLRLTests(unittest.TestCase):
@@ -32,6 +38,12 @@ class ActICLRLTests(unittest.TestCase):
         actual = [w * LOSS_NORMALIZER for _, w in group.weighted_turns(3)]
         for value, expected in zip(actual, [1 / 3, -1 / 3, 0.05 / 12, 0.05 / 12], strict=True):
             self.assertAlmostEqual(value, expected)
+        self.assertEqual(
+            [w * LOSS_NORMALIZER for _, w in group.weighted_turns(3, acquisition=False)], actual[2:],
+        )
+        self.assertEqual(
+            [w * LOSS_NORMALIZER for _, w in group.weighted_turns(3, answering=False)], actual[:2],
+        )
 
     def test_teacher_forcing_masks_prompt_and_preserves_sampled_tokens(self):
         prompt = {
@@ -45,3 +57,38 @@ class ActICLRLTests(unittest.TestCase):
         self.assertEqual(batch["mm_token_type_ids"].tolist(), [[1, 0, 0, 0]])
         self.assertIs(batch["pixel_values"], prompt["pixel_values"])
         self.assertEqual(labels.tolist(), [[-100, -100, 7, 8]])
+
+    def test_visual_placeholders_have_zero_probability_in_both_policy_paths(self):
+        model_config = SimpleNamespace(image_token_id=4, video_token_id=5)
+        visual_tokens = visual_input_token_ids(model_config)
+        self.assertEqual(visual_tokens, (4, 5))
+        logits = torch.tensor([0.0, 0.1, 0.2, 0.3, 9.0, 8.0], requires_grad=True)
+
+        class Model:
+            device = torch.device("cpu")
+            generation_config = SimpleNamespace(eos_token_id=2, bos_token_id=1)
+
+            def generate(self, input_ids, generation_config):
+                from transformers import SuppressTokensLogitsProcessor
+
+                mask = SuppressTokensLogitsProcessor(generation_config.suppress_tokens, device="cpu")
+                scores = mask(input_ids, logits.detach().unsqueeze(0))
+                sampled = scores.argmax(dim=-1, keepdim=True)
+                return SimpleNamespace(sequences=torch.cat((input_ids, sampled), dim=1), scores=[scores])
+
+            def __call__(self, input_ids, logits_to_keep, use_cache):
+                return SimpleNamespace(logits=logits.view(1, 1, -1))
+
+        model = Model()
+        processor = SimpleNamespace(
+            tokenizer=SimpleNamespace(pad_token_id=0), batch_decode=lambda rows, **kwargs: ["text"],
+        )
+        with patch("torch.autocast", return_value=nullcontext()):
+            turn, = make_sampler(model, processor, visual_tokens)(
+                [{"input_ids": torch.tensor([[1, 4]])}], 1, temperature=1.0,
+            )
+            scoring_logp = token_log_probabilities(model, [turn], model.device, 0, 1.0, visual_tokens)
+        self.assertEqual(turn.tokens.tolist(), [3])
+        torch.testing.assert_close(scoring_logp, turn.old_logp)
+        scoring_logp.sum().backward()
+        torch.testing.assert_close(logits.grad[4:], torch.zeros(2))
