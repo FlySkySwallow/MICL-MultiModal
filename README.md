@@ -272,6 +272,88 @@ If the repo id cannot be reached offline, set `SENTENCE_TRANSFORMERS_LOCAL_MODEL
 
 Retrieval helps most on the closed-label task (CIFAR-100 improves monotonically with k), then short-answer VQA and multiple-choice ScienceQA; open-ended captioning gains only marginally. On CIFAR-100 / Flickr30k the question is a fixed template, so the text cosine is constant and 0.7/0.3 is equivalent to image-only ranking. The full per-k table, figures, and per-sample flip cases are in `results/w3/metrics.md` (generated, git-ignored).
 
+## ActICL reproduction
+
+The ActICL pipeline adds active demonstration acquisition and joint post-training to the four-dataset MICL project. The recorded run uses Qwen2.5-VL-7B-Instruct, 4-bit NF4 QLoRA on the language layers, and three RTX 4090 GPUs per training run. It evaluates the method with local data, budgets, and hardware. ActICL uses its own seed-2026 split with **8,000 held-out queries**. The earlier 200-query-per-dataset results above use seed 42. [Reproduction plan](ACTICL复现方案-3x4090.md) · [Reproduction handoff](ActICL复现成果交接.md)
+
+Run these commands from the repository root with the processed datasets under `output/` and local Qwen and CLIP models available. SFT and RL also require the PEFT dependency in [requirements-sft.txt](requirements-sft.txt). On the reproduction server, activate the existing environment with `source ~/venvs/main/bin/activate`.
+
+### Step 1 · Frozen data and baselines
+
+[Data builder](scripts/build_acticl_data.py) · [Split and bank rules](src/acticl/bank.py) · [Baseline evaluator](scripts/eval_acticl_baselines.py)
+
+Split **20,000 queries** by image into 4,000 SFT source queries, 8,000 RL queries, and 8,000 held-out queries. Build a shared pool of **50,000 demonstrations** and freeze a bank of **512 candidates per query**. Candidate banks mix same-task, CLIP-similar, cross-dataset, and random examples. The three query splits have disjoint query IDs and image keys. Held-out image keys are also excluded from the shared pool.
+
+```bash
+# Build the frozen splits and banks once, then verify them.
+python scripts/build_acticl_data.py --phase all --seed 2026
+python scripts/build_acticl_data.py --phase verify
+
+# Evaluate the full held-out split. Use --phase verify alone for existing data.
+python scripts/eval_acticl_baselines.py --modes none --batch-size 8 --resume --output-dir results/acticl/baselines/none
+for mode in random retrieve; do
+  python scripts/eval_acticl_baselines.py --modes "$mode" --batch-size 24 --resume --output-dir "results/acticl/baselines/$mode"
+done
+```
+
+Both 4-shot baselines draw from the same bank for each query. The random baseline draws four distinct examples. The similarity baseline ranks by CLIP image and text cosine similarities with weights 0.7 and 0.3. All three baselines use greedy decoding with a 48-token answer limit.
+
+| Dataset | Held-out queries | Metric | Zero-shot | Random 4-shot | Similarity 4-shot |
+|---|---:|---|---:|---:|---:|
+| ScienceQA | 827 | normalized exact-match | 85.49% | 86.46% | 85.49% |
+| VQAv2 | 3,200 | normalized exact-match | 81.09% | 83.06% | 83.87% |
+| CIFAR-100 | 2,373 | class-token recall | 41.09% | 45.15% | 71.20% |
+| Flickr30k | 1,600 | CIDEr | 0.0854 | 0.0964 | 0.0925 |
+
+### Step 2 · Active demonstration acquisition
+
+The model issues four structured actions. `search` returns up to six previews, `read` reveals a selected candidate, `curate` changes which examples are retained, and `solve` commits the context. A separate answering call receives the query and the retained examples in read order. The local budgets are **8 tool calls**, **8,192 acquisition tokens**, and **4,096 retained-context tokens**. Fixed 4-shot requires exactly four retained examples. Adaptive selection can also commit an empty context. [Tool protocol](src/acticl/actions.py) · [Rollout implementation](src/acticl/rollout.py)
+
+```bash
+# Exercise the tool protocol and scoring without generating VLM answers.
+python scripts/run_acticl_rollout.py --split sft_source --per-dataset 3 --shots 4 adaptive --dry-run
+```
+
+The scripted check submitted a nonempty context on **21 of 24 requests** with zero rejected calls. It passed **9/12** fixed 4-shot and **12/12** adaptive requests. In a separate 12-request smoke test, the pretrained model submitted no nonempty contexts. Four adaptive requests ended with empty contexts, and eight fixed-count requests failed their budget checks. These runs motivated a pilot SFT stage for the tool protocol.
+
+### Step 3 · Rejection-sampled supervised fine-tuning
+
+The pilot uses scripted acquisition with model-generated answers. Filtering 256 attempts produced 188 pilot training pairs. The resulting adapter collected the formal training data with four acquisition attempts per query and two answers per committed context. Filtering required valid tools, a nonempty context within the budgets, and a qualifying answer. Flickr30k uses a per-query CIDEr threshold based on reference captions. The filter retains the best qualifying answer per trajectory and deduplicates the accepted examples. [Filtering and supervision](src/acticl/sft.py)
+
+The formal SFT runner uses the pilot adapter and saved pilot sampling checks to collect and merge three shards, then trains a fresh LoRA adapter from the base model. For a prepared reproduction workspace with those pilot artifacts, select three available GPUs.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 bash scripts/run_acticl_sft_full.sh
+```
+
+Formal SFT retained **4,000 trajectory–answer pairs from 8,296 attempts**, covering 1,787 unique questions. The dataset counts were 468 ScienceQA, 1,655 VQAv2, 886 CIFAR-100, and 991 Flickr30k. Training used LoRA rank 32, alpha 64, learning rate `2e-4`, and two epochs for **534 updates**. Cross-entropy supervises the generated tool actions and answer tokens. Prompts, images, and replayed tool outputs serve as context. [SFT driver](scripts/run_acticl_sft_full.sh) · [SFT trainer](scripts/train_acticl_sft.py)
+
+The SFT check used the same **32 held-out questions** in both modes, with eight questions per dataset. It submitted nonempty contexts on **31/32** fixed 4-shot and **32/32** adaptive requests. There was one budget failure and zero rejected tool calls.
+
+### Step 4 · Joint reinforcement learning
+
+Start from formal SFT and use the separate 8,000-query RL split, half fixed 4-shot and half adaptive. Sample **two acquisition trajectories and two answers per valid context**, with nine query groups per update. The acquisition objective rewards answer quality and penalizes resource use and failed trajectories. The answering objective compares answers within the same context, mixing a fixed reference score into the baseline. The trainer applies a clipped token objective to both stages and ramps the acquisition and context costs between steps 100 and 200. [Reward and advantages](src/acticl/reward.py) · [RL trainer](scripts/train_acticl_rl.py)
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 python -m torch.distributed.run --standalone --nproc-per-node=3 \
+  scripts/train_acticl_rl.py --output checkpoints/acticl-rl-health --max-updates 50 --lr 5e-5
+
+# Continue from the 50-step check on idle GPUs and run the matched validation.
+bash scripts/run_acticl_rl_recovery.sh
+```
+
+The first 50 updates yielded **881/900** nonempty submissions. The first full run later lost nonempty submissions from step 95 onward and stopped after a generated image placeholder caused a mismatch during replay. The successful run resumed from step 50, lowered the learning rate from `5e-5` to `2e-6`, and masked visual input-only tokens in sampling and loss calculation.
+
+| Completed training check | Result |
+|---|---:|
+| Optimizer updates | **889** |
+| RL queries covered | **8,000** |
+| Nonempty submissions on training rollouts | **15,770 / 16,000 (98.56%)** |
+| Rejected tool calls on training rollouts | **69 / 86,677** |
+| Peak allocated GPU memory per rank, maximum | **14.16 GiB** |
+
+The final adapter passed validation. On the same 32-question check as SFT, it submitted nonempty contexts on **30/32** fixed 4-shot and **32/32** adaptive requests with zero rejected calls. These figures measure the acquisition workflow and checkpoint readiness. Full-set answer quality and training-stage comparisons are recorded in the [reproduction handoff](ActICL复现成果交接.md). [Recovery driver](scripts/run_acticl_rl_recovery.sh) · [Final validator](scripts/validate_acticl_rl.py)
+
 ## Script arguments
 
 All flags for every entry point, in one place. Defaults reflect the current code; `0` for `--num-samples` means "all samples".
