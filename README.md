@@ -6,7 +6,7 @@ A research toolkit for **Multimodal In-Context Learning (MICL)** on ScienceQA, V
 
 - [MICL baselines](#evaluation) cover zero-shot and retrieval-augmented evaluation, a sweep over demonstration counts, offline CIDEr rescoring, and plots.
 - [ActICL reproduction](#acticl-reproduction) covers frozen query splits and candidate banks, tool-based acquisition, SFT, joint RL, and evaluation with training ablations.
-- [Web demo](#web-demo) provides free-form chat and held-out questions in replay or live mode, plus an offline experiment dashboard.
+- [Web demo](#web-demo) provides free-form chat, a held-out question explorer with PNG export, and an offline experiment dashboard.
 
 The project uses four datasets.
 
@@ -66,12 +66,14 @@ MICL-MultiModal/
 ├── src/                           # Shared metrics, prompts, CIDEr, and retrieval
 │   └── acticl/                    # Banks, actions, rollouts, SFT filtering, and RL objectives
 ├── demo/                          # Local HTTP server, three pages, and static assets
+│   └── static/vendor/             # Local browser screenshot library and license
+├── demo-images/                   # Exported demo screenshots and per-question analysis
+│   ├── 自由问答/                  # Free-form chat screenshots
+│   ├── 数据集体验/                # 16 question folders with five strategy screenshots each
+│   │   └── demo结果解读.md         # Within-question comparisons and links to the original PNGs
+│   └── 实验结果/                  # Result dashboards for four datasets and two selection settings
 ├── tests/                         # Rollout, SFT, and RL unit tests
 ├── report/                        # Course progress reports
-├── download.py                    # Optional Qwen checkpoint download helper
-├── requirements-sft.txt           # PEFT dependency pin
-├── ACTICL复现方案-3x4090.md        # Reproduction plan
-├── ActICL复现成果交接.md          # Reproduction and results handoff
 ├── output/                        # Prepared dataset inputs
 │   └── {scienceqa,vqav2,cifar100,flickr30k}/{demos.jsonl,eval.jsonl,images/}
 ├── data/                          # Frozen manifests, embedding cache, and downloaded models
@@ -366,15 +368,31 @@ The ablation runner compares a fresh joint RL control against `without_acquisiti
 bash scripts/run_acticl_ablations.sh rear
 ```
 
-The launcher reuses completed reports. The four variant reports and the aggregate comparison are written under `results/acticl/evaluation/ablation/`. See the [reproduction handoff](ActICL复现成果交接.md) for the main scores and [the web demo](#web-demo) for the latest available ablation results.
+The launcher reuses completed reports. The four variant reports and the aggregate comparison are written under `results/acticl/evaluation/ablation/`.
+
+The five-step reproduction is complete. The main evaluation covers 32,000 requests, and the four ablation groups cover 64,000 requests. Under adaptive selection, joint RL improves VQAv2 by 3.97 percentage points and CIFAR-100 by 1.43 points relative to SFT. ScienceQA and Flickr30k score lower than SFT in both settings. The adaptive joint RL run uses 51.3% fewer acquisition tokens than its fixed 4-shot run. Removing SFT leads to budget failures on all 8,000 fixed 4-shot requests. [Step 5 results](ActICL第五步复现结果.md) · [Overall evaluation](ActICL复现结果解读与评价.md)
+
+A follow-up check found same-question variants in the banks for 449 of 827 ScienceQA held-out questions and one Flickr30k question with an identical image file in its bank. The same-image file check found no matches for VQAv2 and CIFAR-100. The scores above use the original evaluation banks. [Evaluation scope and counts](ActICL第五步复现结果.md#1-评测设置与验收)
 
 ## Web demo
 
 ```bash
+source ~/venvs/main/bin/activate
+python -m demo.server --check
 python -m demo.server --mode mock --port 7860
 ```
 
-The service listens on `127.0.0.1:7860` on the server. Open the forwarded port in your browser to use **Free-form chat** (`/`), **Dataset explorer** (`/datasets`), and **Experiment results** (`/results`). In mock mode, free-form chat simulates replies and dataset questions replay matching saved evaluations where available. The results page reads saved metrics in either mode. For SSH port forwarding and live startup, see [the demo guide](demo/README.md).
+The service listens on `127.0.0.1:7860` on the server. Open the forwarded port to use the three pages.
+
+| Page | Features |
+|---|---|
+| Free-form chat (`/`) | Text, an optional image, and follow-up turns. Mock mode provides simulated replies. |
+| Dataset explorer (`/datasets`) | Draw a held-out question from one of four datasets, choose a demonstration strategy, and inspect the answer, score, examples, and tool trace. Mock mode replays matching saved evaluations or shows a scoreless sample report. The report flags retained ScienceQA examples with the same question stem and reference answer. |
+| Experiment results (`/results`) | Filter baseline, SFT, joint RL, and four completed ablation results by dataset and selection setting. Both modes read the same saved results. |
+
+Use **导出截图** on the dataset page to download a PNG of the page including the current question, settings, and any displayed report. The filename follows `dataset-question-code-selection-strategy.png`, for example `ScienceQA-sqa_06668-ActICL固定4条.png`. The browser renders the PNG using the bundled [html2canvas 1.4.1](https://html2canvas.hertzen.com/configuration).
+
+For SSH port forwarding, mock replay, and live startup on an idle GPU, see the [demo guide](demo/README.md).
 
 ## Script arguments
 
@@ -483,6 +501,7 @@ The ActICL commands use `output/` for the converted data, `data/acticl/` for fro
 | `--gpu` | required for `live` | Index among visible GPUs, starting at 0 |
 | `--checkpoint` | `data/hf_cache/Qwen2.5-VL-7B-Instruct` | Local base model directory |
 | `--adapter` | `checkpoints/acticl-rl-recovered/progress/step-000889` | Local joint RL adapter for adaptive and fixed-count ActICL questions |
+| `--check` | off | Check the delivered pages, data, replay samples, and summaries before serving. Live mode also checks local model and dependency files. |
 
 POST requests use `Content-Type: application/json`. The demo frontend calls the following endpoints.
 
@@ -495,6 +514,14 @@ POST requests use `Content-Type: application/json`. The demo frontend calls the 
 | `POST /api/dataset-answer` | `query_id` and `strategy` of `adaptive`, `fixed`, `retrieve`, `random`, or `none`. Set `count` to 1–4 for `fixed`, `retrieve`, and `random`. | Answer, references, task score, retained examples, resource use, and tool log, with source `live`, `replay`, or `mock` |
 | `GET /api/results` | None | Saved metrics by dataset and selection mode, baseline scores, and ablation status or scores |
 
+## Demo walkthroughs
+
+- The free-form chat gallery shows example conversations in the multimodal interface. [Free-form chat screenshots](demo-images/自由问答/)
+- The dataset explorer walkthrough compares five answering modes for each of 16 held-out questions. Each table links the original screenshot for every mode. [Per-question walkthrough and screenshots](demo-images/数据集体验/demo结果解读.md)
+- The results gallery shows the four datasets in adaptive and fixed 4-shot settings, including task scores, acquisition costs, and training ablations. [Experiment dashboard screenshots](demo-images/实验结果/)
+
 ## License
 
 MIT
+
+The vendored html2canvas distribution includes its [MIT license](demo/static/vendor/html2canvas-LICENSE.txt).
