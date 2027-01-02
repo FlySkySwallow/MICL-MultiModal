@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f8f9fd">
+    <title>实验结果 · ActICL</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/results.css">
+    <script src="/static/common.js" defer></script>
+    <script src="/static/vendor/html2canvas-1.4.1.min.js" defer></script>
+    <script src="/static/results.js" defer></script>
+</head>
+<body>
+    <div class="layout">
+        <aside class="sidebar">
+            <a class="brand" href="/" aria-label="ActICL 多模态实验台首页">
+                <span class="brand-mark" aria-hidden="true"><span></span></span>
+                <span class="brand-copy"><strong>ActICL</strong><small>多模态实验台</small></span>
+            </a>
+            <nav aria-label="页面导航" class="navigation">
+                <a class="nav-item" href="/" title="自由问答">
+                    <span class="icon icon-chat" aria-hidden="true"></span><span class="nav-label">自由问答</span>
+                </a>
+                <a class="nav-item" href="/datasets" title="数据集体验">
+                    <span class="icon icon-layers" aria-hidden="true"></span><span class="nav-label">数据集体验</span>
+                </a>
+                <a class="nav-item active" href="/results" aria-current="page" title="实验结果">
+                    <span class="icon icon-bars" aria-hidden="true"></span><span class="nav-label">实验结果</span>
+                </a>
+            </nav>
+            <div class="sidebar-model">
+                <span class="model-mark" aria-hidden="true">Q</span>
+                <span><strong>Qwen2.5-VL</strong><small>7B Instruct</small></span>
+            </div>
+        </aside>
+
+        <main class="workspace results-workspace">
+            <header class="topbar">
+                <span class="page-name">实验结果</span>
+                <div class="page-actions">
+                    <button class="refresh-results" id="refresh-results" type="button">
+                        <span aria-hidden="true">↻</span><span id="refresh-label">刷新结果</span>
+                    </button>
+                    <button class="secondary-button" id="export-screenshot" type="button" data-html2canvas-ignore disabled>导出截图</button>
+                </div>
+                <p class="export-error" id="export-error" role="alert" data-html2canvas-ignore hidden></p>
+            </header>
+
+            <div class="main-scroll">
+                <div class="results-content">
+                    <header class="results-intro">
+                        <div>
+                            <h1>评测总览</h1>
+                            <p>比较留出集上的作答得分、选例开销和训练消融。</p>
+                        </div>
+                        <span class="scope-label" id="scope-label" hidden></span>
+                    </header>
+                    <p class="results-notice" id="results-status" role="status">正在读取已保存的评测结果…</p>
+
+                    <div id="results-dashboard" hidden>
+                        <div class="results-filters">
+                            <fieldset class="result-fieldset" id="result-datasets">
+                                <legend>数据集</legend>
+                                <div class="result-choices">
+                                    <label><input type="radio" name="result-dataset" value="scienceqa" checked><span>ScienceQA</span></label>
+                                    <label><input type="radio" name="result-dataset" value="vqav2"><span>VQAv2</span></label>
+                                    <label><input type="radio" name="result-dataset" value="cifar100"><span>CIFAR-100</span></label>
+                                    <label><input type="radio" name="result-dataset" value="flickr30k"><span>Flickr30k</span></label>
+                                </div>
+                            </fieldset>
+                            <fieldset class="result-fieldset" id="result-modes">
+                                <legend>选例设置</legend>
+                                <div class="result-choices mode-choices">
+                                    <label><input type="radio" name="result-mode" value="adaptive" checked><span>自适应</span></label>
+                                    <label><input type="radio" name="result-mode" value="fixed_4"><span>固定 4 条</span></label>
+                                </div>
+                            </fieldset>
+                        </div>
+
+                        <div class="results-grid">
+                            <section class="result-panel score-panel" aria-labelledby="score-title">
+                                <header class="result-panel-header">
+                                    <div><h2 id="score-title">任务得分</h2><p id="score-caption"></p></div>
+                                    <span class="metric-tag" id="score-metric"></span>
+                                </header>
+                                <ul class="score-chart" id="score-chart" aria-label="任务得分对比"></ul>
+                                <div class="score-axis" id="score-axis" aria-hidden="true"></div>
+                                <p class="result-footnote">零样本使用 0 条示例。随机与相似度基线使用 4 条。选例设置只切换 SFT 和联合 RL。</p>
+                            </section>
+
+                            <div class="results-side">
+                                <section class="result-panel delta-panel" aria-labelledby="delta-title">
+                                    <h2 id="delta-title">联合 RL 相对 SFT</h2>
+                                    <div class="delta-figure">
+                                        <strong id="delta-value">—</strong><span id="delta-unit"></span>
+                                    </div>
+                                    <p id="delta-detail"></p>
+                                </section>
+                                <section class="result-panel resource-panel" aria-labelledby="resource-title">
+                                    <header class="result-panel-header"><h2 id="resource-title">示例获取开销</h2></header>
+                                    <table class="resource-table">
+                                        <thead><tr><th scope="col">指标</th><th scope="col">SFT</th><th scope="col">联合 RL</th></tr></thead>
+                                        <tbody id="resource-body"></tbody>
+                                    </table>
+                                </section>
+                            </div>
+                        </div>
+
+                        <section class="result-panel ablation-panel" aria-labelledby="ablation-title">
+                            <header class="result-panel-header">
+                                <div><h2 id="ablation-title">训练消融</h2><p id="ablation-caption"></p></div>
+                                <span class="metric-tag" id="ablation-progress"></span>
+                            </header>
+                            <div class="ablation-scroll" tabindex="0" aria-label="消融对照表">
+                                <table class="ablation-table">
+                                    <thead>
+                                        <tr><th scope="col">训练设置</th><th scope="col" id="ablation-metric">得分</th><th scope="col">相对对照</th><th scope="col">平均获取 token</th><th scope="col">进度</th></tr>
+                                    </thead>
+                                    <tbody id="ablation-body"></tbody>
+                                </table>
+                            </div>
+                        </section>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+</body>
+</html>

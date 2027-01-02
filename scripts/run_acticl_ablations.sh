@@ -17,6 +17,10 @@ case "$lane" in
         variants=(without_answering joint_control)
         allowed_gpus=,3,4,5,
         ;;
+    rear)
+        variants=(without_acquisition without_answering joint_control rl_only)
+        allowed_gpus=,3,4,5,
+        ;;
     parallel)
         ;;
     *)
@@ -68,6 +72,16 @@ if [[ "$lane" == parallel ]]; then
     (( failed == 0 ))
     python -u scripts/summarize_acticl_stage5.py --ablation-summary
     exit 0
+fi
+
+if [[ "$lane" == rear ]]; then
+    # Let the existing worker finish its training and evaluation on these GPUs.
+    exec 8>>"$results/run-second.lock"
+    if ! flock -n 8; then
+        printf '%s Waiting for the running GPU 3–5 worker before taking over.\n' "$(date -Is)"
+        flock 8
+    fi
+    printf '%s Remaining variants restricted to GPUs 3,4,5.\n' "$(date -Is)"
 fi
 
 wait_for_gpus() {
@@ -138,6 +152,6 @@ for variant in "${variants[@]}"; do
     fi
 done
 (( failed_variants == 0 ))
-if [[ "$lane" == serial ]]; then
+if [[ "$lane" == serial || "$lane" == rear ]]; then
     python -u scripts/summarize_acticl_stage5.py --ablation-summary
 fi

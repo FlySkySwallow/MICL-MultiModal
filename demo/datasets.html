@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f8f9fd">
+    <title>数据集体验 · ActICL</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/datasets.css">
+    <script src="/static/common.js" defer></script>
+    <script src="/static/vendor/html2canvas-1.4.1.min.js" defer></script>
+    <script src="/static/datasets.js" defer></script>
+</head>
+<body>
+    <div class="layout">
+        <aside class="sidebar">
+            <a class="brand" href="/" aria-label="ActICL 多模态实验台首页">
+                <span class="brand-mark" aria-hidden="true"><span></span></span>
+                <span class="brand-copy"><strong>ActICL</strong><small>多模态实验台</small></span>
+            </a>
+
+            <nav aria-label="页面导航" class="navigation">
+                <a class="nav-item" href="/" title="自由问答">
+                    <span class="icon icon-chat" aria-hidden="true"></span><span class="nav-label">自由问答</span>
+                </a>
+                <a class="nav-item active" href="/datasets" aria-current="page" title="数据集体验">
+                    <span class="icon icon-layers" aria-hidden="true"></span><span class="nav-label">数据集体验</span>
+                </a>
+                <a class="nav-item" href="/results" title="实验结果">
+                    <span class="icon icon-bars" aria-hidden="true"></span><span class="nav-label">实验结果</span>
+                </a>
+            </nav>
+            <div class="sidebar-model">
+                <span class="model-mark" aria-hidden="true">Q</span>
+                <span><strong>Qwen2.5-VL</strong><small>7B Instruct</small></span>
+            </div>
+        </aside>
+
+        <main class="workspace dataset-workspace">
+            <header class="topbar">
+                <span class="page-name">数据集体验</span>
+                <div class="page-actions">
+                    <span class="mode-pill" id="mode-pill" role="status">
+                        <span class="mode-dot" aria-hidden="true"></span><span id="mode-label">正在连接</span>
+                    </span>
+                    <button class="secondary-button" id="export-screenshot" type="button" data-html2canvas-ignore disabled>导出截图</button>
+                </div>
+                <p class="export-error" id="export-error" role="alert" data-html2canvas-ignore hidden></p>
+            </header>
+
+            <div class="main-scroll">
+                <div class="lab-content">
+                    <header class="lab-intro">
+                        <h1>从一道题开始</h1>
+                        <p>从留出集随机选题，观察不同示例策略下的回答和选例过程。</p>
+                    </header>
+
+                    <fieldset class="dataset-options" id="dataset-options">
+                        <legend class="screen-reader">选择数据集</legend>
+                        <label class="dataset-option">
+                            <input type="radio" name="dataset" value="scienceqa" checked>
+                            <span class="dataset-name">ScienceQA</span><span class="dataset-task">科学选择题</span>
+                        </label>
+                        <label class="dataset-option">
+                            <input type="radio" name="dataset" value="vqav2">
+                            <span class="dataset-name">VQAv2</span><span class="dataset-task">图像问答</span>
+                        </label>
+                        <label class="dataset-option">
+                            <input type="radio" name="dataset" value="cifar100">
+                            <span class="dataset-name">CIFAR-100</span><span class="dataset-task">图像分类</span>
+                        </label>
+                        <label class="dataset-option">
+                            <input type="radio" name="dataset" value="flickr30k">
+                            <span class="dataset-name">Flickr30k</span><span class="dataset-task">图像描述</span>
+                        </label>
+                    </fieldset>
+
+                    <div class="lab-grid">
+                        <section class="lab-panel problem" aria-labelledby="problem-title">
+                            <div class="panel-header">
+                                <h2 id="problem-title">当前题目</h2>
+                                <button class="secondary-button" id="draw-question" type="button">
+                                    <span aria-hidden="true">↻</span>随机换题
+                                </button>
+                            </div>
+                            <p class="panel-notice" id="question-status" role="status">正在抽题…</p>
+                            <div id="question-card" hidden>
+                                <div class="problem-photo"><img id="problem-image" alt="当前留出题的配图"></div>
+                                <div class="problem-text">
+                                    <span class="problem-id" id="problem-id"></span>
+                                    <p id="problem-question"></p>
+                                    <ol class="problem-options" id="problem-options" type="A" hidden></ol>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section class="lab-panel settings" aria-labelledby="settings-title">
+                            <div class="panel-header"><h2 id="settings-title">作答设置</h2></div>
+                            <form class="settings-form" id="dataset-form">
+                                <div class="settings-field">
+                                    <label for="strategy">选例方式</label>
+                                    <select id="strategy">
+                                        <option value="adaptive">ActICL 自适应</option>
+                                        <option value="fixed">ActICL 固定数量</option>
+                                        <option value="retrieve">相似度检索</option>
+                                        <option value="random">随机选例</option>
+                                        <option value="none">零样本</option>
+                                    </select>
+                                </div>
+                                <div class="settings-field" id="count-field" hidden>
+                                    <label for="example-count">示例数量</label>
+                                    <select id="example-count">
+                                        <option value="1">1 条</option>
+                                        <option value="2">2 条</option>
+                                        <option value="3">3 条</option>
+                                        <option value="4" selected>4 条</option>
+                                    </select>
+                                </div>
+                                <p class="strategy-note" id="strategy-note">模型在预算内决定保留多少条示例。</p>
+                                <p class="replay-note" id="replay-note" hidden></p>
+                                <dl class="settings-details">
+                                    <div><dt>作答模型</dt><dd id="settings-model">ActICL · 联合 RL</dd></div>
+                                    <div><dt>评分指标</dt><dd id="settings-metric">—</dd></div>
+                                </dl>
+                                <button class="send answer-button" id="answer-button" type="submit" disabled>
+                                    <span id="answer-button-label">开始作答</span><span class="icon icon-send" aria-hidden="true"></span>
+                                </button>
+                            </form>
+                        </section>
+                    </div>
+
+                    <section class="lab-panel report" id="report" aria-labelledby="report-title" tabindex="-1">
+                        <div class="panel-header">
+                            <h2 id="report-title">回答报告</h2>
+                            <span class="report-source" id="report-source" hidden></span>
+                        </div>
+                        <p class="panel-notice" id="report-status" role="status">作答后，这里会显示答案、得分、所用示例和工具记录。</p>
+                        <div class="report-content" id="report-content" hidden>
+                            <p class="report-caption" id="report-caption"></p>
+                            <p class="overlap-note" id="overlap-note" role="status" hidden></p>
+                            <dl class="report-metrics" id="report-metrics"></dl>
+                            <div class="answer-grid">
+                                <section class="answer-card">
+                                    <h3 id="predicted-title">模型回答</h3><p id="predicted-answer"></p>
+                                </section>
+                                <section class="answer-card reference-card">
+                                    <h3>参考答案</h3><ul id="reference-answers"></ul>
+                                </section>
+                            </div>
+                            <details class="report-detail" id="used-examples">
+                                <summary>保留的示例</summary>
+                                <div class="retained-grid" id="example-list"></div>
+                            </details>
+                            <details class="report-detail" id="tool-trace">
+                                <summary>工具调用记录</summary>
+                                <ol class="trace-list" id="step-list"></ol>
+                            </details>
+                        </div>
+                    </section>
+                </div>
+            </div>
+        </main>
+    </div>
+</body>
+</html>

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f8f9fd">
+    <title>自由问答 · ActICL</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/common.js" defer></script>
+    <script src="/static/vendor/html2canvas-1.4.1.min.js" defer></script>
+    <script src="/static/app.js" defer></script>
+</head>
+<body>
+    <div class="layout">
+        <aside class="sidebar">
+            <a class="brand" href="/" aria-label="ActICL 多模态实验台首页">
+                <span class="brand-mark" aria-hidden="true"><span></span></span>
+                <span class="brand-copy"><strong>ActICL</strong><small>多模态实验台</small></span>
+            </a>
+
+            <button class="new-chat" id="new-chat" type="button" aria-label="新对话">
+                <span class="icon icon-plus" aria-hidden="true"></span><span>新对话</span>
+            </button>
+
+            <nav aria-label="页面导航" class="navigation">
+                <a class="nav-item active" href="/" aria-current="page" title="自由问答">
+                    <span class="icon icon-chat" aria-hidden="true"></span><span class="nav-label">自由问答</span>
+                </a>
+                <a class="nav-item" href="/datasets" title="数据集体验">
+                    <span class="icon icon-layers" aria-hidden="true"></span><span class="nav-label">数据集体验</span>
+                </a>
+                <a class="nav-item" href="/results" title="实验结果">
+                    <span class="icon icon-bars" aria-hidden="true"></span><span class="nav-label">实验结果</span>
+                </a>
+            </nav>
+
+            <div class="sidebar-model">
+                <span class="model-mark" aria-hidden="true">Q</span>
+                <span><strong>Qwen2.5-VL</strong><small>7B Instruct</small></span>
+            </div>
+        </aside>
+
+        <main class="workspace">
+            <header class="topbar">
+                <span class="page-name">自由问答</span>
+                <div class="page-actions">
+                    <span class="mode-pill" id="mode-pill" role="status">
+                        <span class="mode-dot" aria-hidden="true"></span><span id="mode-label">正在连接</span>
+                    </span>
+                    <button class="secondary-button" id="export-screenshot" type="button" data-html2canvas-ignore>导出截图</button>
+                </div>
+                <p class="export-error" id="export-error" role="alert" data-html2canvas-ignore hidden></p>
+            </header>
+
+            <div class="main-scroll" id="main-scroll">
+                <section class="empty-state content-width" id="empty-state" aria-labelledby="welcome-title">
+                    <div class="hero">
+                        <div class="hero-mark" aria-hidden="true">
+                            <span class="icon icon-chat"></span><span class="hero-spark">✦</span>
+                        </div>
+                        <h1 id="welcome-title">今天想问什么？</h1>
+                        <p>输入一个问题，或上传一张图片一起提问。</p>
+                    </div>
+                    <div class="suggestions" aria-label="示例问题">
+                        <button class="suggestion text-example" id="text-example" type="button">
+                            <span class="suggestion-copy">
+                                <span class="example-kind"><span class="icon icon-text" aria-hidden="true">Aa</span>文字示例</span>
+                                <strong>什么是多模态问答？</strong>
+                            </span>
+                            <span class="icon icon-diagonal" aria-hidden="true"></span>
+                        </button>
+                        <button class="suggestion image-example" id="image-example" type="button">
+                            <span class="suggestion-copy">
+                                <span class="example-kind"><span class="icon icon-image" aria-hidden="true"></span>图像示例</span>
+                                <strong>这张图片里发生了什么？</strong>
+                                <span class="example-action">载入图片 <span aria-hidden="true">↗</span></span>
+                            </span>
+                            <img src="/assets/example.png" alt="水面上划着红色皮划艇的人" width="104" height="90">
+                        </button>
+                    </div>
+                </section>
+
+                <section class="conversation content-width" id="conversation" aria-label="问答记录" role="log" hidden></section>
+            </div>
+
+            <div class="composer-wrap content-width">
+                <p class="notice" id="notice" role="alert" hidden></p>
+                <form class="composer" id="composer">
+                    <div class="attachment" id="attachment" hidden>
+                        <img id="attachment-preview" alt="待发送图片">
+                        <span id="attachment-name"></span>
+                        <button id="remove-image" type="button" class="remove-image" aria-label="移除图片">×</button>
+                    </div>
+                    <label class="screen-reader" for="question">问题</label>
+                    <textarea id="question" rows="2" maxlength="3000" placeholder="输入问题，或上传一张图片…"></textarea>
+                    <div class="composer-actions">
+                        <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+                        <button class="upload" id="upload" type="button" title="PNG / JPG / WebP · 最大 4 MB">
+                            <span class="icon icon-image" aria-hidden="true"></span><span>添加图片</span>
+                        </button>
+                        <button class="send" id="send" type="submit" disabled>
+                            <span id="send-label">发送</span><span class="icon icon-send" aria-hidden="true"></span>
+                        </button>
+                    </div>
+                </form>
+                <p class="composer-hint"><kbd>Enter</kbd> 发送 <span aria-hidden="true">·</span> <kbd>Shift + Enter</kbd> 换行</p>
+            </div>
+        </main>
+    </div>
+</body>
+</html>
