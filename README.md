@@ -1,24 +1,14 @@
 # MICL-MultiModal
 
-A portable toolkit for **retrieval-augmented Multimodal In-Context Learning (MICL)** research. It (1) converts four public multimodal datasets into a unified JSONL schema, (2) provides a task-aware evaluation framework for zero-shot vision–language inference, and (3) evaluates retrieval-augmented MICL with a k ablation (zero-shot vs. retrieved in-context demos).
+A research toolkit for **Multimodal In-Context Learning (MICL)** on ScienceQA, VQAv2, CIFAR-100, and Flickr30k. It evaluates zero-shot and retrieval-augmented VLMs on prepared datasets and reproduces **ActICL**, including active demonstration acquisition, supervised fine-tuning, joint reinforcement learning, and matched held-out evaluation. The local web demo provides free-form chat, dataset questions, and an experiment dashboard.
 
 ## What this repository provides
 
-- `prepare_data.py` — a **self-contained** converter (no external project modules required). It extracts the raw ZIP archives once, then converts the local files into JSONL. Multi-volume archives are supported.
-- `scripts/eval_zero_shot.py` — evaluation framework + **zero-shot baseline** on the four datasets. Loads the VLM once (4-bit NF4), samples a fixed number of queries per dataset with a fixed seed, scores predictions with dataset-appropriate metrics, and writes per-dataset JSON plus an aggregate baseline table.
-- `scripts/rescore_flickr_cider.py` — recomputes CIDEr from saved predictions without reloading the 7B (useful when changing only the caption metric).
-- `scripts/eval_k_ablation.py` — **retrieval-augmented MICL** evaluation: zero-shot (`none`) vs. CLIP-retrieved in-context demos (`retrieve`), with a k ablation over `k∈{1,2,4,8}` on all four datasets.
-- `scripts/plot_curves.py` — plots accuracy–k (CIDEr–k for Flickr30k) curves and the task-spectrum (net gain Δ vs. task openness) figure from the ablation table.
-- `scripts/summarize_w3.py` — aggregates all per-cell results into `metrics.md`: two-mode comparison, full k table, and none→retrieve flip cases.
-- `src/` — scoring, prompt, and retrieval modules used by the evaluators:
-  - `metrics.py` — task-aware answer extraction and scoring (pure Python, unit-testable without a GPU).
-  - `prompt.py` — zero-shot and multi-image ICL message construction (real chat template).
-  - `cider.py` — CIDEr caption scorer (1–4-gram TF-IDF cosine, pure Python, no Java dependency).
-  - `retriever.py` — demo retriever: CLIP image + MiniLM text cosine top-k (0.7/0.3), `.npy` index cache.
-- `datasets/` — local directory for raw downloads (not tracked by git).
-- `results/` — evaluation outputs (not tracked by git).
+- [MICL baselines](#evaluation) cover zero-shot and retrieval-augmented evaluation, a sweep over demonstration counts, offline CIDEr rescoring, and plots.
+- [ActICL reproduction](#acticl-reproduction) covers frozen query splits and candidate banks, tool-based acquisition, SFT, joint RL, and evaluation with training ablations.
+- [Web demo](#web-demo) provides free-form chat and held-out questions in replay or live mode, plus an offline experiment dashboard.
 
-The converter supports four datasets:
+The project uses four datasets.
 
 | Dataset | Task | Source |
 |---|---|---|
@@ -29,90 +19,81 @@ The converter supports four datasets:
 
 ## Dataset download
 
-All raw dataset archives are distributed through one Baidu Netdisk link:
-
-- URL: https://pan.baidu.com/s/1gNz3fIznbEeyzuTriTkSLQ?pwd=nuaa
-- Extraction code: `nuaa`
-
-After downloading, place the ZIP files (or extracted directories) under `datasets/` using the layout shown below. No manual extraction is required: the script extracts the needed members once into `datasets/<name>/_extracted/` (using sequential I/O, which is much faster than random reads from a split archive) and reuses them on later runs. Multi-volume sets such as `VQAv2.z01 ... VQAv2.z10 + VQAv2.zip` and `Flickr30k.zip.001/.002` are supported.
+The raw archives are available through the dataset links above with extraction code `nuaa`. This workspace starts from the prepared `output/` directory. Copy it from the existing reproduction workspace if you are setting up another machine. Starting from the raw archives also requires the original W1 converter (`prepare_data.py`), which is absent from this checkout. `build_acticl_data.py` reads the converted JSONL and images.
 
 ## Installation
 
-Dependencies are grouped by workflow — install only what the stage you need requires. Python 3.10+ is recommended throughout.
-
-| Workflow | Command | Needed for |
-|---|---|---|
-| Data preparation | `pip install pandas pyarrow pillow` | `prepare_data.py` (`pandas + pyarrow` only for the ScienceQA parquet reader; `pillow` for image decode/dedupe) |
-| VLM evaluation | `pip install torch transformers accelerate bitsandbytes qwen-vl-utils pillow numpy sentence-transformers` | `eval_zero_shot.py`, `eval_k_ablation.py`, `rescore_flickr_cider.py` (7B 4-bit NF4 inference + scoring) |
-| Sentence encoder (default) | included above | `eval_k_ablation.py` uses `sentence-transformers/all-MiniLM-L6-v2` by default for question text (0.7 image + 0.3 text) |
-| Plotting | `pip install matplotlib` | `plot_curves.py` (CPU only; any Python env with matplotlib works) |
-
-Install everything at once if you plan to run the full pipeline:
+Use Python 3.10 or newer and run commands from the project root. On the reproduction server, activate the existing environment.
 
 ```bash
-pip install pandas pyarrow pillow numpy \
-  torch transformers accelerate bitsandbytes qwen-vl-utils \
-  sentence-transformers matplotlib
+source ~/venvs/main/bin/activate
 ```
 
-Notes:
+For a new environment, install the packages needed for your workflow in order.
 
-- The default sentence encoder (`sentence-transformers/all-MiniLM-L6-v2`) is downloaded from HuggingFace on first use. In an offline environment, set `SENTENCE_TRANSFORMERS_LOCAL_MODEL=/path/to/local/snapshot` and the retriever will load that snapshot instead.
-- The CLIP retriever uses HuggingFace **`transformers.CLIPModel` / `CLIPProcessor`** (already covered by the VLM evaluation line). **`open-clip-torch` is not needed.**
-- CIDEr scoring is pure Python (lowercase + contraction-splitting tokenizer). **No Java / CoreNLP / PTBTokenizer dependency.**
-- `--dry-run` modes need **none** of the model dependencies: they skip both the 7B and CLIP, and feed gold answers as predictions to validate the data/scoring/plotting scaffolding on CPU.
-- A CUDA GPU is expected for real 7B inference (`device_map="auto"`, 4-bit NF4). Data preparation and plotting are CPU-only.
+| Workflow | Installation | Used for |
+|---|---|---|
+| CPU preview and data checks | `python -m pip install numpy Pillow filelock` | Mock demo, ActICL split verification, and baseline smoke tests |
+| Qwen checkpoint download | `python -m pip install huggingface-hub` | Standalone download helper on a machine with network access |
+| Qwen inference and CLIP features | Install a matching CUDA build of PyTorch and TorchVision, then run `python -m pip install transformers==5.17.0 accelerate==1.15.0 bitsandbytes==0.51.0 qwen-vl-utils==0.0.14 safetensors` | Real baseline runs, bank encoding, rollouts, and live demo |
+| LoRA training and adapter inference | `python -m pip install -r requirements-sft.txt` | SFT, RL, full adapter evaluation, and live ActICL dataset questions |
+| Legacy MICL text retrieval | `python -m pip install sentence-transformers` | Default MiniLM text encoder in `eval_k_ablation.py` |
+| Plotting | `python -m pip install matplotlib` | `plot_curves.py` |
 
-## Data layout
+The reproduction server uses Python 3.10, PyTorch 2.5.1 with CUDA 12.4, TorchVision 0.20.1, and PEFT 0.21.3. Its PEFT installation is under `/tmp/acticl-peft` and is imported through `PYTHONPATH`. Use the following in that environment while the directory is available, or install PEFT from [requirements-sft.txt](requirements-sft.txt) into the active virtual environment.
 
-All paths default to being **relative to this script's directory**, so the repo is portable across machines:
+```bash
+export PYTHONPATH="/tmp/acticl-peft${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+- ActICL uses a local Qwen2.5-VL-7B-Instruct checkpoint and a local `openai/clip-vit-base-patch32` snapshot with `model.safetensors`. Pass `--checkpoint` or `--clip-model` where supported when the model files live outside the default paths below. The CLIP retriever uses Hugging Face Transformers. Legacy MICL can load an offline MiniLM snapshot via `SENTENCE_TRANSFORMERS_LOCAL_MODEL`.
+- Real Qwen inference uses CUDA with 4-bit NF4. The training launchers use Bash and `flock` on Linux. GPU auto-selection uses `nvidia-smi`, and the scheduled handoff relies on user-level systemd services.
+- Dry runs use gold answers as predictions to check the pipeline on CPU. The ActICL rollout dry run still uses PyTorch, TorchVision, Transformers, and Qwen vision utilities for preprocessing and token counts. It needs the local Qwen processor and matching CLIP snapshot, and uses CPU CLIP for cache misses by default. CIDEr rescoring and Markdown summaries use the standard library. Plotting uses Matplotlib.
+
+## Repository layout
+
+The main source files and local artifacts are organized as follows. Run the evaluation and orchestration commands from the project root.
 
 ```
 MICL-MultiModal/
-├── prepare_data.py
-├── datasets/            # <- put raw downloads here (NOT tracked by git)
-│   ├── ScienceQA/       # ScienceQA.zip
-│   ├── VQAv2/           # VQAv2.z01 ... .z10 + VQAv2.zip
-│   ├── Flickr30k/       # Flickr30k.zip.001 / .002
-│   └── CIFAR-100/       # CIFAR-100.zip
-│   # each <name>/_extracted/ is created by the script (NOT tracked by git)
-├── scripts/             # eval_zero_shot.py, eval_k_ablation.py,
-│                        # rescore_flickr_cider.py, plot_curves.py
-├── src/                 # metrics.py, prompt.py, cider.py, retriever.py
-└── output/              # generated, NOT tracked by git
-    ├── scienceqa/{demos.jsonl, eval.jsonl, images/}
-    ├── vqav2/{demos.jsonl, eval.jsonl, images/}
-    ├── flickr30k/{demos.jsonl, eval.jsonl, images/}
-    └── cifar100/{demos.jsonl, eval.jsonl, images/}
+├── scripts/                       # MICL and ActICL command-line entry points
+│   ├── eval_zero_shot.py, eval_k_ablation.py
+│   ├── rescore_flickr_cider.py, plot_curves.py, summarize_w3.py
+│   ├── build_acticl_data.py, eval_acticl_baselines.py, run_acticl_rollout.py
+│   ├── build_acticl_sft.py, train_acticl_sft.py, train_acticl_rl.py
+│   ├── validate_acticl_rl.py, summarize_acticl_stage5.py
+│   └── run_acticl_*.sh, finish_acticl_sft.sh
+├── src/                           # Shared metrics, prompts, CIDEr, and retrieval
+│   └── acticl/                    # Banks, actions, rollouts, SFT filtering, and RL objectives
+├── demo/                          # Local HTTP server, three pages, and static assets
+├── tests/                         # Rollout, SFT, and RL unit tests
+├── report/                        # Course progress reports
+├── download.py                    # Optional Qwen checkpoint download helper
+├── requirements-sft.txt           # PEFT dependency pin
+├── ACTICL复现方案-3x4090.md        # Reproduction plan
+├── ActICL复现成果交接.md          # Reproduction and results handoff
+├── output/                        # Prepared dataset inputs
+│   └── {scienceqa,vqav2,cifar100,flickr30k}/{demos.jsonl,eval.jsonl,images/}
+├── data/                          # Frozen manifests, embedding cache, and downloaded models
+│   ├── acticl/                    # sft_source.jsonl, rl.jsonl, held_out.jsonl, demo_pool.jsonl,
+│   │                              # sources.json, banks/{records.jsonl,metadata.json}, sft.jsonl
+│   ├── acticl_cache/              # CLIP embeddings used by the ActICL bank builder
+│   └── hf_cache/                  # Qwen2.5-VL-7B-Instruct/ and local CLIP snapshot
+├── checkpoints/                   # Pilot, formal SFT, RL, and ablation adapters and restart states
+├── results/                       # Evaluation, training validation, and logs
+│   ├── zero_shot/                 # Default MICL zero-shot output
+│   ├── w3_k_ablation/             # Default MICL k sweep output, created on demand
+│   └── acticl/
+│       ├── baselines/, rollout/, sft/, rl/
+│       └── evaluation/           # Full matched comparison.json and ablation/
+└── result/                        # Earlier local zero-shot runs
 ```
 
-> **Note:** Raw datasets are large (several GB) and are **not** included in this repository. Download them from the Baidu Netdisk link above and place them under `datasets/<name>/`. The `.gitignore` excludes `datasets/`, `output/` and `results/` so no large files or generated artifacts are committed.
-
-## Data preparation
-
-```bash
-# Convert one dataset (uses ./datasets/<name> by default)
-python prepare_data.py --dataset scienceqa
-
-# Convert all four datasets
-python prepare_data.py --dataset all
-
-# Smoke test: limit to the first N samples
-python prepare_data.py --dataset cifar100 --max-samples 32
-
-# Custom paths (useful when raw data lives elsewhere)
-python prepare_data.py --dataset vqav2 \
-  --root /path/to/VQAv2 --out-root /path/to/output
-
-# Skip extraction and convert an already-extracted directory directly
-python prepare_data.py --dataset vqav2 --root /path/to/extracted --no-extract
-```
-
-(Argument reference: [Script arguments](#script-arguments) → `prepare_data.py`.)
+Code and documents can be copied independently of the large local artifacts. To replay the demo on another machine, also copy the prepared images in `output/`, the frozen ActICL data under `data/acticl/`, and the saved evaluations under `results/acticl/`. Live mode additionally requires the model and adapter files.
 
 ## Output format
 
-Each dataset produces `demos.jsonl` (retrieval pool) and `eval.jsonl` (evaluation set), plus an `images/` folder. Images are deduplicated: when several questions share the same source image (e.g. VQAv2 has ~10 questions per COCO image), only one PNG is written and every sample references it. Every line follows the same schema:
+Each prepared dataset contains `demos.jsonl` (retrieval pool), `eval.jsonl` (evaluation set), and an `images/` folder. Multiple questions can reference the same PNG. Each JSONL line follows the same schema.
 
 ```json
 {
@@ -138,7 +119,7 @@ Each dataset produces `demos.jsonl` (retrieval pool) and `eval.jsonl` (evaluatio
 
 ## Evaluation
 
-The evaluators consume the W1 output layout (`<data-root>/<dataset>/{eval.jsonl,demos.jsonl,images/}`). Two milestones share the **same fixed-seed query set and the same task-aware metrics**, so any difference is attributable to the retrieved demos:
+The MICL evaluators read the prepared data under `<data-root>/<dataset>/{eval.jsonl,demos.jsonl,images/}`. The two evaluation scripts use the same task metrics and select the same query set when run with matching dataset, seed, and sample count arguments.
 
 1. **Zero-shot baseline** — one image + question, no demos (`eval_zero_shot.py`).
 2. **Retrieval-augmented MICL + k ablation** — zero-shot (`none`, k=0) vs. top-k CLIP demos prepended to the prompt (`retrieve`), `k∈{1,2,4,8}` (`eval_k_ablation.py`).
@@ -151,7 +132,7 @@ A single exact-match metric would be wrong here. Each dataset gets a task-approp
 |---|---|---|---|
 | ScienceQA | answer with option text only | option letter / option text | normalized exact-match |
 | VQAv2 | **answer with a short phrase** | strip prefix; collapse leading yes/no clauses | normalized exact-match over multiple references |
-| CIFAR-100 | answer with the class name only | keep descriptive sentence | class-token recall (all class-name tokens present) |
+| CIFAR-100 | answer with the class name only | keep descriptive sentence | class-token recall (fraction of class-name tokens present) |
 | Flickr30k | describe in one sentence | full caption | **CIDEr** (1–4-gram TF-IDF cosine, averaged over 5 references) |
 
 > The short-answer instruction matters: without it, VQAv2 predictions become
@@ -173,25 +154,25 @@ A single exact-match metric would be wrong here. Each dataset gets a task-approp
 ```bash
 # Four datasets, 60 fixed-seed queries each, one model load
 python scripts/eval_zero_shot.py \
-  --data-root D:/path/to/output \
-  --checkpoint /path/to/Qwen2.5-VL-7B-Instruct \
+  --data-root output \
+  --checkpoint data/hf_cache/Qwen2.5-VL-7B-Instruct \
   --datasets scienceqa vqav2 flickr30k cifar100 \
   --num-samples 60 \
-  --output-dir D:/path/to/results/zero_shot
+  --output-dir results/zero_shot
 ```
 
 Smoke test without loading the model (validates data loading, sampling, and scoring; uses gold answers as predictions):
 
 ```bash
 python scripts/eval_zero_shot.py \
-  --data-root D:/path/to/output --dry-run --num-samples 10
+  --data-root output --dry-run --num-samples 10 --output-dir results/zero_shot_smoke
 ```
 
 (Argument reference: [Script arguments](#script-arguments) → `eval_zero_shot.py`.)
 
-**Outputs.** For each dataset: `zero_shot_<dataset>.json` (per-sample predictions/scores plus summary), plus `baseline_table.json` and `baseline_table.md` aggregating all four. In the table, **Score** is the mean per-sample metric; for binary metrics it equals accuracy and `Correct / N` is the hit count. For CIDEr, `Correct / N` is not applicable (`—`). Raw data, model weights, and generated outputs are git-ignored.
+**Outputs.** The evaluator writes `zero_shot_<dataset>.json` with per-question predictions and scores, plus `baseline_table.json` and `baseline_table.md`. The score is the mean per-question metric. For binary metrics this is accuracy and `Correct / N` is the hit count. CIDEr has no binary hit count.
 
-**Baseline results.** Qwen2.5-VL-7B-Instruct (4-bit NF4), 200 queries per dataset sampled with seed 42, `max_new_tokens=48`. No in-context demos and no retrieval. All datasets produced zero empty predictions.
+**Reported MICL baseline.** This table records the zero-shot reference used in course progress update 3. The run used Qwen2.5-VL-7B-Instruct (4-bit NF4), 200 queries per dataset sampled with seed 42, and `max_new_tokens=48`. All datasets produced zero empty predictions. The current workspace's `results/zero_shot/baseline_table.md` contains the results of a separate server run.
 
 | Dataset | Metric | Score | Correct / N |
 |---|---|---:|---:|
@@ -208,9 +189,9 @@ To change the Flickr30k caption metric on an existing run without reloading the 
 
 ```bash
 python scripts/rescore_flickr_cider.py \
-  --data-root D:/path/to/output \
-  --result-json D:/path/to/results/zero_shot_old/zero_shot_flickr30k.json \
-  --output-dir D:/path/to/results/zero_shot_cider
+  --data-root output \
+  --result-json results/zero_shot/zero_shot_flickr30k.json \
+  --output-dir results/zero_shot_cider
 ```
 
 (Argument reference: [Script arguments](#script-arguments) → `rescore_flickr_cider.py`.)
@@ -232,25 +213,25 @@ Image and text are encoded into **separate** indices (different embedding spaces
 
 ```bash
 python scripts/eval_k_ablation.py \
-  --data-root D:/path/to/output/_full_all \
-  --checkpoint /path/to/Qwen2.5-VL-7B-Instruct \
+  --data-root output \
+  --checkpoint data/hf_cache/Qwen2.5-VL-7B-Instruct \
   --datasets scienceqa vqav2 flickr30k cifar100 \
   --ks 1 2 4 8 --num-samples 200 --seed 42 \
-  --output-dir D:/path/to/results/w3
+  --output-dir results/w3_k_ablation
 
 python scripts/plot_curves.py \
-  --table D:/path/to/results/w3/ablation_table.json \
-  --output-dir D:/path/to/results/w3/figures
+  --table results/w3_k_ablation/ablation_table.json \
+  --output-dir results/w3_k_ablation/figures
 
 python scripts/summarize_w3.py \
-  --result-dir D:/path/to/results/w3
+  --result-dir results/w3_k_ablation
 ```
 
 CPU dry-run (no 7B, no CLIP index; sequential demos keep the scaffolding testable — predictions are gold answers, so scores are not meaningful):
 
 ```bash
-python scripts/eval_k_ablation.py --data-root D:/path/to/output/_full_all \
-  --datasets scienceqa vqav2 flickr30k cifar100 --ks 1 2 4 8 --num-samples 10 --dry-run
+python scripts/eval_k_ablation.py --data-root output --datasets scienceqa vqav2 flickr30k cifar100 \
+  --ks 1 2 4 8 --num-samples 10 --dry-run --output-dir results/w3_k_ablation_smoke
 ```
 
 To force CLIP onto the CPU in a real run (e.g. no free GPU), pass `--device cpu`; note the 7B model itself still needs CUDA via `device_map="auto"`.
@@ -261,7 +242,7 @@ If the repo id cannot be reached offline, set `SENTENCE_TRANSFORMERS_LOCAL_MODEL
 
 **Outputs.** Per `(dataset, mode, k)` cell: `<dataset>_none.json` and `<dataset>_retrieve_k<k>.json` (per-sample predictions, demo ids, image counts, and summary). Aggregate: `ablation_table.json` / `.md` with a `delta = retrieve − none` column. Figures: `k_curve_<dataset>.png`, `k_curve_combined.png`, and `task_spectrum_k4.png`. `summarize_w3.py` additionally writes `metrics.md` with the two-mode comparison, the full k table, and none→retrieve flip cases.
 
-**Results.** Qwen2.5-VL-7B-Instruct (4-bit NF4), the same 200 fixed-seed queries and seed-42 split as the zero-shot baseline, `k∈{1,2,4,8}`. Scores are accuracy for the three classification/VQA datasets and CIDEr for Flickr30k. Retrieval uses the default 0.7 image + 0.3 MiniLM text policy on all four datasets.
+**Results.** Qwen2.5-VL-7B-Instruct (4-bit NF4), the same 200 fixed-seed queries per dataset as the zero-shot baseline (seed 42), `k∈{1,2,4,8}`. ScienceQA and VQAv2 use exact match, CIFAR-100 uses mean class-token recall, and Flickr30k uses CIDEr. Retrieval uses the default 0.7 image + 0.3 MiniLM text policy on all four datasets.
 
 | Dataset | Metric | none (k=0) | best retrieve | best k | Δ (best − none) |
 |---|---|---:|---:|---:|---:|
@@ -270,13 +251,13 @@ If the repo id cannot be reached offline, set `SENTENCE_TRANSFORMERS_LOCAL_MODEL
 | CIFAR-100 | class-token recall | 0.3900 | **0.7600** | 8 | +0.3700 |
 | Flickr30k | CIDEr | 0.1022 | **0.1122** | 2 | +0.0100 |
 
-Retrieval helps most on the closed-label task (CIFAR-100 improves monotonically with k), then short-answer VQA and multiple-choice ScienceQA; open-ended captioning gains only marginally. On CIFAR-100 / Flickr30k the question is a fixed template, so the text cosine is constant and 0.7/0.3 is equivalent to image-only ranking. The full per-k table, figures, and per-sample flip cases are in `results/w3/metrics.md` (generated, git-ignored).
+Retrieval helps most on the closed-label task (CIFAR-100 improves monotonically with k), followed by short-answer VQA and multiple-choice ScienceQA. Open-ended captioning gains are smaller. The default sweep writes `results/w3_k_ablation/ablation_table.json`. The plotting and summary commands above write the figures and `metrics.md` alongside it.
 
 ## ActICL reproduction
 
 The ActICL pipeline adds active demonstration acquisition and joint post-training to the four-dataset MICL project. The recorded run uses Qwen2.5-VL-7B-Instruct, 4-bit NF4 QLoRA on the language layers, and three RTX 4090 GPUs per training run. It evaluates the method with local data, budgets, and hardware. ActICL uses its own seed-2026 split with **8,000 held-out queries**. The earlier 200-query-per-dataset results above use seed 42. [Reproduction plan](ACTICL复现方案-3x4090.md) · [Reproduction handoff](ActICL复现成果交接.md)
 
-Run these commands from the repository root with the processed datasets under `output/` and local Qwen and CLIP models available. SFT and RL also require the PEFT dependency in [requirements-sft.txt](requirements-sft.txt). On the reproduction server, activate the existing environment with `source ~/venvs/main/bin/activate`.
+Run these commands from the project root with the processed datasets under `output/`, local Qwen and CLIP models available, and the environment from [Installation](#installation) activated.
 
 ### Step 1 · Frozen data and baselines
 
@@ -284,16 +265,33 @@ Run these commands from the repository root with the processed datasets under `o
 
 Split **20,000 queries** by image into 4,000 SFT source queries, 8,000 RL queries, and 8,000 held-out queries. Build a shared pool of **50,000 demonstrations** and freeze a bank of **512 candidates per query**. Candidate banks mix same-task, CLIP-similar, cross-dataset, and random examples. The three query splits have disjoint query IDs and image keys. Held-out image keys are also excluded from the shared pool.
 
-```bash
-# Build the frozen splits and banks once, then verify them.
-python scripts/build_acticl_data.py --phase all --seed 2026
-python scripts/build_acticl_data.py --phase verify
+Verify frozen data in an existing workspace. To build from prepared datasets in a fresh workspace, first run `python scripts/build_acticl_data.py --phase all --seed 2026`.
 
-# Evaluate the full held-out split. Use --phase verify alone for existing data.
+```bash
+python scripts/build_acticl_data.py --phase verify
+```
+
+For a new baseline run, write results into the per-mode folders used by SFT validation and dataset replay, then merge the three tables for Step 5.
+
+```bash
 python scripts/eval_acticl_baselines.py --modes none --batch-size 8 --resume --output-dir results/acticl/baselines/none
 for mode in random retrieve; do
   python scripts/eval_acticl_baselines.py --modes "$mode" --batch-size 24 --resume --output-dir "results/acticl/baselines/$mode"
 done
+
+python - <<'PY'
+import json
+from pathlib import Path
+
+root = Path("results/acticl/baselines")
+rows = []
+for mode in ("none", "random", "retrieve"):
+    path = root / mode / "baseline_table.json"
+    rows.extend(json.loads(path.read_text(encoding="utf-8")))
+staged = root / ".baseline_table.tmp"
+staged.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+staged.replace(root / "baseline_table.json")
+PY
 ```
 
 Both 4-shot baselines draw from the same bank for each query. The random baseline draws four distinct examples. The similarity baseline ranks by CLIP image and text cosine similarities with weights 0.7 and 0.3. All three baselines use greedy decoding with a 48-token answer limit.
@@ -354,21 +352,35 @@ The first 50 updates yielded **881/900** nonempty submissions. The first full ru
 
 The final adapter passed validation. On the same 32-question check as SFT, it submitted nonempty contexts on **30/32** fixed 4-shot and **32/32** adaptive requests with zero rejected calls. These figures measure the acquisition workflow and checkpoint readiness. Full-set answer quality and training-stage comparisons are recorded in the [reproduction handoff](ActICL复现成果交接.md). [Recovery driver](scripts/run_acticl_rl_recovery.sh) · [Final validator](scripts/validate_acticl_rl.py)
 
+### Step 5 · Full held-out evaluation and training ablations
+
+The main evaluation uses the same **8,000 held-out questions** as Step 1 and makes **16,000 requests per model**, covering fixed 4-shot and adaptive selection. The launcher verifies Step 4, evaluates the formal SFT and recovered joint RL adapters in shards, then writes `results/acticl/evaluation/comparison.json`.
+
+```bash
+bash scripts/run_acticl_stage5.sh
+```
+
+The ablation runner compares a fresh joint RL control against `without_acquisition`, `without_answering`, and `rl_only`. Each uses learning rate `2e-6` from its first update. The fresh control provides the matched comparison for these variants. To restrict the queue to physical GPU indices 3–5, use the `rear` mode.
+
+```bash
+bash scripts/run_acticl_ablations.sh rear
+```
+
+The launcher reuses completed reports. The four variant reports and the aggregate comparison are written under `results/acticl/evaluation/ablation/`. See the [reproduction handoff](ActICL复现成果交接.md) for the main scores and [the web demo](#web-demo) for the latest available ablation results.
+
+## Web demo
+
+```bash
+python -m demo.server --mode mock --port 7860
+```
+
+The service listens on `127.0.0.1:7860` on the server. Open the forwarded port in your browser to use **Free-form chat** (`/`), **Dataset explorer** (`/datasets`), and **Experiment results** (`/results`). In mock mode, free-form chat simulates replies and dataset questions replay matching saved evaluations where available. The results page reads saved metrics in either mode. For SSH port forwarding and live startup, see [the demo guide](demo/README.md).
+
 ## Script arguments
 
-All flags for every entry point, in one place. Defaults reflect the current code; `0` for `--num-samples` means "all samples".
+Run `python scripts/<script>.py --help` or `python -m demo.server --help` for the parser help. Paths below are shown relative to the project root. Dataset identifiers are `scienceqa`, `vqav2`, `cifar100`, and `flickr30k`.
 
-### prepare_data.py
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `--dataset` | `all` | One of `scienceqa`, `vqav2`, `flickr30k`, `cifar100`, `all` |
-| `--root` | `./datasets/<name>` | Override the raw dataset root for a single dataset |
-| `--out-root` | `./output` | Output directory |
-| `--max-samples` | unlimited | Cap the number of samples (for smoke tests) |
-| `--eval-ratio` | `0.2` | Fraction of samples reserved for evaluation |
-| `--seed` | `42` | Shuffle seed for reproducible demo/eval splits |
-| `--no-extract` | off | Skip extraction; read directly from an already-extracted directory |
+The optional [`download.py`](download.py) helper takes no arguments. It uses the mirror configured in that file to download Qwen2.5-VL-7B-Instruct into `data/hf_cache/Qwen2.5-VL-7B-Instruct/`.
 
 ### eval_zero_shot.py
 
@@ -397,9 +409,9 @@ All flags for every entry point, in one place. Defaults reflect the current code
 | `--max-demos` | `20000` | Demo-pool cap (used for large pools like VQAv2) |
 | `--clip-model` | `openai/clip-vit-base-patch32` | CLIP model path or HF id (loaded via transformers) |
 | `--text-model` | `sentence-transformers/all-MiniLM-L6-v2` | Sentence encoder for question text (score-level fusion); pass `''` to fall back to the CLIP text tower (old W3 feature-level fusion) |
-| `--image-weight` | `0.7` | Image weight (0.7 image + 0.3 text, default on all datasets); image/text indices are weight-independent and cached across weights |
+| `--image-weight` | unset, uses `0.7` | Override the image weight in image/text score fusion |
 | `--device` | auto | Force CLIP / text-encoder device (`cpu` / `cuda`) |
-| `--output-dir` | `./results/w3` | Where per-cell JSON + aggregate tables are written |
+| `--output-dir` | `results/w3_k_ablation` | Where per-cell JSON and aggregate tables are written |
 | `--dry-run` | off | Skip 7B/CLIP load; feed gold answers as predictions |
 | `--skip-none` | off | Reuse an existing `<dataset>_none.json` instead of rerunning zero-shot |
 
@@ -418,7 +430,7 @@ All flags for every entry point, in one place. Defaults reflect the current code
 | Flag | Default | Meaning |
 |---|---|---|
 | `--table` | required | `ablation_table.json` from `eval_k_ablation.py` |
-| `--output-dir` | `results/w3/figures` | Figure output directory |
+| `--output-dir` | `results/w3_k_ablation/figures` | Figure output directory |
 | `--spectrum-k` | `4` | Which k to use for the task-spectrum Δ figure |
 
 ### summarize_w3.py
@@ -428,6 +440,60 @@ All flags for every entry point, in one place. Defaults reflect the current code
 | `--result-dir` | required | `eval_k_ablation.py` output dir (holds `<ds>_*.json` + `ablation_table.json`) |
 | `--output` | `<result-dir>/metrics.md` | Report path |
 | `--primary-k` | `4` | k used for the flip-case analysis and the two-mode comparison column |
+
+### ActICL data and baselines
+
+The ActICL commands use `output/` for the converted data, `data/acticl/` for frozen manifests, and `data/acticl_cache/` for CLIP embeddings by default. The default Qwen directory is `data/hf_cache/Qwen2.5-VL-7B-Instruct/`. The default CLIP directory is the local `models--openai--clip-vit-base-patch32/snapshots/3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268` under `data/hf_cache/`.
+
+| Entry point | Arguments and defaults |
+|---|---|
+| [`build_acticl_data.py`](scripts/build_acticl_data.py) | `--phase all` runs split preparation and bank building. Use `prepare`, `banks`, or `verify` to run one operation. `--data-root`, `--out`, `--clip-model`, and `--cache-dir` override paths. `--seed` defaults to `2026`, `--device` to `cuda`, and `--batch-size` to `64`. `--smoke` creates a small test split. Choose a new `--out` to prepare another split. |
+| [`eval_acticl_baselines.py`](scripts/eval_acticl_baselines.py) | `--datasets` defaults to all four and `--modes` to `none random retrieve`. `--num-samples 0` uses the entire held-out split. `--batch-size` defaults to `1`, `--max-new-tokens` to `48`, and `--seed` to `2026`. Set paths with `--data-root`, `--acticl-dir`, `--checkpoint`, and `--output-dir`. Output defaults to `results/acticl/baselines/` or `results/acticl/baseline_dry_run/` with `--dry-run`. `--resume` reuses per-dataset results with matching inputs. |
+
+### ActICL rollout and training
+
+| Entry point | Arguments and defaults |
+|---|---|
+| [`run_acticl_rollout.py`](scripts/run_acticl_rollout.py) | `--split` accepts `sft_source` (default), `rl`, or `held_out`. `--datasets` defaults to all four. `--per-dataset 1` and `--query-offset 0` select queries. `--shots 4 adaptive` runs both requests per query, and `--alternate-shots` alternates among the requested settings. `--policy` defaults to `model` and also accepts `scripted`. `--dry-run` uses scripted acquisition and gold answers. |
+| Rollout paths and budgets | Override input paths with `--data-root`, `--acticl-dir`, `--cache-dir`, `--checkpoint`, and `--clip-model`. `--clip-device` defaults to `cpu`. `--adapter` loads a local adapter for real inference. `--acquisition-budget` defaults to `8192`. `--output` defaults to `results/acticl/rollout/<policy>.jsonl`, or `dry_run.jsonl` in that directory for a dry run. |
+| Rollout sampling and recovery | `--trajectories 1`, `--answer-samples 1`, `--temperature 0`, and `--seed 2026` control sampling. `--batch-size` defaults to `1`. Batched model inference supports `--resume`. `--num-shards 1` and `--shard-index 0` select a shard. For batched SFT source rollouts, `--accepted-target` and `--sft-max-length 4096` control collection of eligible pairs. |
+| [`build_acticl_sft.py`](scripts/build_acticl_sft.py) | `--rollouts` requires one or more JSONL paths. `--out` defaults to `data/acticl/sft.jsonl`. `--target-pairs` optionally sets an exact pair count. `--max-length` defaults to `4096`, `--acquisition-budget` to `8192`, and `--seed` to `2026`. `--acticl-dir` and `--checkpoint` override input paths. |
+| [`train_acticl_sft.py`](scripts/train_acticl_sft.py) | Set `--sft-data` and `--output`. `--epochs 2`, `--grad-accum 5`, `--turn-batch-size 1`, `--max-length 4096`, `--lr 2e-4`, and `--seed 2026` are the defaults. `--max-updates` optionally caps training. `--save-every` defaults to `25` for uncapped training and `0` for capped runs. `--acticl-dir`, `--data-root`, and `--checkpoint` override inputs. Incomplete runs can reuse snapshots beside the final output directory. |
+| [`train_acticl_rl.py`](scripts/train_acticl_rl.py) | Set `--output`. `--sft-adapter` defaults to `checkpoints/acticl-sft-full/`. `--resume-from` starts a new recovery run from a saved RL state. `--ablation` accepts `joint_control`, `without_acquisition`, `without_answering`, or `rl_only` and can resume its own saved state in `--output`. `--acticl-dir`, `--data-root`, `--cache-dir`, and `--clip-model` override data and CLIP paths. |
+| RL training settings | `--max-updates 50`, `--groups-per-rank 3`, `--updates-per-rollout 2`, `--rollout-batch-size 6`, `--turn-batch-size 2`, `--save-every 10`, `--lr 5e-5`, `--temperature 1.0`, and `--seed 2026` are script defaults. Formal recovery and ablation launchers pass `--max-updates 889 --lr 2e-6`. |
+| [`validate_acticl_rl.py`](scripts/validate_acticl_rl.py) | Requires completed `--training` and prefix `--health` training JSONs and `--output` for the validation report. Provide both `--held-out` and `--sft-held-out` rollout paths for matched validation. |
+
+### Reproduction launchers and evaluation summaries
+
+| Entry point | Usage |
+|---|---|
+| [`run_acticl_sft_full.sh`](scripts/run_acticl_sft_full.sh) | With `CUDA_VISIBLE_DEVICES` set, run `--full` (default), `--collection-only`, `--training-only`, or `--shard-only N`. Full and training-only runs require three GPUs, collection accepts one to three, and a single shard needs one GPU and a shard index from 0 to 2. |
+| [`finish_acticl_sft.sh`](scripts/finish_acticl_sft.sh) | Server-side continuation for pending SFT work. The optional `--assist-shard-2` mode uses the approved GPU index set in `ACTICL_SHARED_GPU`. The existing handoff can give this shard an exclusive device via `ACTICL_SHARD2_HANDOFF_GPU`. |
+| [`run_acticl_rl_recovery.sh`](scripts/run_acticl_rl_recovery.sh) | No arguments. Continues from the verified 50-step health checkpoint on idle GPUs and runs matched validation. |
+| [`run_acticl_stage5.sh`](scripts/run_acticl_stage5.sh) | No arguments. Waits for or completes Step 4, reuses completed held-out shards, and calls the main summarizer. This launcher and the RL recovery launcher select GPUs by host-wide idle status. |
+| [`run_acticl_ablations.sh`](scripts/run_acticl_ablations.sh) | The optional queue is `serial` (default, idle GPUs), `rear` (all outstanding variants on GPUs 3–5), `first` (GPUs 0–2), `second` (GPUs 3–5), or `parallel` (server-specific handoff across both trios). |
+| [`summarize_acticl_stage5.py`](scripts/summarize_acticl_stage5.py) | No options builds the main comparison. `--ablation <variant>` validates and summarizes the three evaluation shards for one variant. `--ablation-summary` compares the four completed variants against the matched joint RL control. These modes read existing outputs and use no GPU. |
+
+### Demo server and HTTP API
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--mode` | `mock` | `mock` uses simulation and saved evaluations. `live` loads the model on the first inference request. `--enable-model` is an alias for `--mode live`. |
+| `--port` | `7860` | Port on the server's loopback interface |
+| `--gpu` | required for `live` | Index among visible GPUs, starting at 0 |
+| `--checkpoint` | `data/hf_cache/Qwen2.5-VL-7B-Instruct` | Local base model directory |
+| `--adapter` | `checkpoints/acticl-rl-recovered/progress/step-000889` | Local joint RL adapter for adaptive and fixed-count ActICL questions |
+
+POST requests use `Content-Type: application/json`. The demo frontend calls the following endpoints.
+
+| Method and path | Input | Response |
+|---|---|---|
+| `GET /api/status` | None | `mode` reports `preview` or `live` |
+| `GET /api/dataset-sample` | `dataset` and optional `exclude` (previous question ID) | Random held-out question, task metric, and image URL |
+| `GET /api/dataset-image` | `id` of a question or example | PNG image |
+| `POST /api/chat` | `messages` array with alternating user and assistant turns, ending with a user turn. Each turn has `role` and `text`. User turns may include an `image` data URL. | `mode` and `reply` |
+| `POST /api/dataset-answer` | `query_id` and `strategy` of `adaptive`, `fixed`, `retrieve`, `random`, or `none`. Set `count` to 1–4 for `fixed`, `retrieve`, and `random`. | Answer, references, task score, retained examples, resource use, and tool log, with source `live`, `replay`, or `mock` |
+| `GET /api/results` | None | Saved metrics by dataset and selection mode, baseline scores, and ablation status or scores |
 
 ## License
 
